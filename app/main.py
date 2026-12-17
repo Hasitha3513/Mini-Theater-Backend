@@ -14,11 +14,15 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app import onboarding
 from app.adapters.gcp_identity import GcpIdentityProvider
+from app.benefits import install_benefits
+from app.business_api import install_business
 from app.config import Settings
 from app.database import session_factory
+from app.documents import DocumentStorage, Scanner, install_documents
 from app.errors import ServiceError
 from app.identity import Identity, IdentityProvider
 from app.models import Account, AuditEvent, LoginSession, StaffInvitation, now
+from app.operations import install_operations
 from app.security import CSRF_COOKIE, SESSION_COOKIE, check_csrf, digest, issue_csrf
 
 
@@ -84,6 +88,8 @@ def create_app(
     settings: Settings | None = None,
     provider: IdentityProvider | None = None,
     sessions: sessionmaker[Session] | None = None,
+    storage: DocumentStorage | None = None,
+    scanner: Scanner | None = None,
 ) -> FastAPI:
     config = settings or Settings()
     app = FastAPI(title="Theater New authentication", version="0.1.0")
@@ -196,6 +202,8 @@ def create_app(
         db.execute(text("SELECT digest FROM login_sessions LIMIT 1"))
         db.execute(text("SELECT scope FROM bootstrap_states LIMIT 1"))
         db.execute(text("SELECT token_digest FROM staff_invitations LIMIT 1"))
+        db.execute(text("SELECT id FROM document_uploads LIMIT 1"))
+        db.execute(text("SELECT id FROM cinema_bookings LIMIT 1"))
         return {"status": "ready", "identity_provider": "configured_not_live_probed"}
 
     @app.get("/api/auth/v1/csrf")
@@ -397,6 +405,10 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return invitation_view(invitation)
 
+    install_documents(app, config, database, current, csrf, storage, scanner)
+    install_business(app, config, database, current, csrf)
+    install_benefits(app, config, database, current, csrf)
+    install_operations(app, config, database, current, csrf)
     return app
 
 

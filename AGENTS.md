@@ -15,3 +15,9 @@
 - Store invitation digests only; secret returned once in no-store response, link fragment only. Never send real email or implement frontend screens without task scope.
 - One pending invite per scoped normalized email; accept/cancel/reissue must remain transactional and race-safe. Role grants revoke application sessions and require fresh login.
 - Migration0002 must precede deployment; test rollbacks only on disposable databases. Preserve original account/session records. No general staff role-edit/removal endpoint is approved by this task.
+
+
+## Owner task BACKEND-INTEGRATION-001
+- Latest owner scope permits code, migrations and non-force source delivery in this backend and separately in Mini-Theater frontend, on codex/ branches; never main/deployment. Preserve unrelated frontend UI changes.
+- Business contracts/current limits: docs/BUSINESS_API.md and MODULE_INVENTORY.md. One canonical SQL booking/event source, owner/room locks, immutable accepted quotes/invoices, explicit idempotent refund posting.
+- GCP configuration and scanner remain unset. Never bypass quarantine, trust client roles, import browser personas or claim real-cloud acceptance. Temporary QA fixtures stay outside runtime source.

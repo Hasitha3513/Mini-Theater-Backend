@@ -1,6 +1,7 @@
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+from app import benefits, business, documents, operations  # noqa: F401
 from app.config import Settings
 from app.models import Base
 

@@ -117,3 +117,45 @@ def test_runtime_rejects_emulator(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FIREBASE_AUTH_EMULATOR_HOST", "localhost:9099")
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_document_signed_urls_are_nonoverwriting_sized_and_generation_pinned() -> None:
+    client = MagicMock()
+    client.bucket.return_value.iam_configuration.uniform_bucket_level_access_enabled = True
+    client.bucket.return_value.iam_configuration.public_access_prevention = "enforced"
+    adapter = QuarantineStorage(client, "private-fictional-quarantine")
+    adapter.upload_url("quarantine/generated", "application/pdf", 100)
+    args = client.bucket.return_value.blob.return_value.generate_signed_url.call_args.kwargs
+    assert args["headers"] == {"x-goog-if-generation-match": "0", "Content-Length": "100"}
+    assert args["method"] == "PUT"
+    adapter.download_url("quarantine/generated", 42)
+    args = client.bucket.return_value.blob.return_value.generate_signed_url.call_args.kwargs
+    assert args["query_parameters"] == {"generation": "42"}
+    assert args["response_disposition"] == "attachment"
+
+
+def test_workload_signing_uses_explicit_identity_without_embedded_key() -> None:
+    credentials = MagicMock()
+    credentials.valid = True
+    credentials.token = "synthetic-workload-access-token"
+    storage = QuarantineStorage(
+        MagicMock(),
+        "private-fictional-quarantine",
+        "synthetic@example.iam.gserviceaccount.com",
+        credentials,
+    )
+    assert storage.signing_options() == {
+        "service_account_email": "synthetic@example.iam.gserviceaccount.com",
+        "access_token": "synthetic-workload-access-token",
+    }
+
+
+@pytest.mark.parametrize("uniform,prevention", [(False, "enforced"), (True, "inherited")])
+def test_document_signing_refuses_unconfirmed_private_bucket(uniform, prevention):
+    client = MagicMock()
+    client.bucket.return_value.iam_configuration.uniform_bucket_level_access_enabled = uniform
+    client.bucket.return_value.iam_configuration.public_access_prevention = prevention
+    adapter = QuarantineStorage(client, "private-fictional-quarantine")
+    with pytest.raises(ValueError):
+        adapter.upload_url("quarantine/generated", "application/pdf", 100)
+    client.bucket.return_value.blob.return_value.generate_signed_url.assert_not_called()

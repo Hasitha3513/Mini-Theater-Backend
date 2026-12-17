@@ -39,3 +39,7 @@ Current role changes and suspension are checked against SQL state every request.
 ## Next implementation task
 
 Operator bootstrap and staff invitation APIs are implemented and locally tested. Next integrate the existing React frontend through a mode-controlled identity adapter in its own separately authorized repository change. Screening API implementation needs file types/size/retention and booking-service authorization decisions first.
+
+
+## Current business integration addendum
+The owner subsequently authorised frontend and business APIs. Separate `documents`, `business`, `business_api`, `benefits`, and `operations` modules now share this deployment unit/auth dependencies/PostgreSQL transaction boundary. Existing prior “future” statements above describe the original authentication-only slice. See BUSINESS_API.md and MODULE_INVENTORY.md for the implemented subset; INVITE role checks and the provider boundary remain unchanged.

@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     recent_login_seconds: int = Field(default=300, ge=60, le=600)
     require_staff_mfa: bool = True
     quarantine_bucket: str = ""
+    storage_signer_email: str = ""
 
     @model_validator(mode="after")
     def secure_configuration(self) -> "Settings":

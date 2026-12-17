@@ -13,7 +13,7 @@ FastAPI authentication microservice using **GCP Identity Platform**, **PostgreSQ
 - GCS resumable quarantine adapter with no-overwrite precondition and object metadata inspection.
 - Typed errors, OpenAPI, health endpoints, dependency locks, non-root Docker image and GitHub checks.
 
-**Not yet implemented:** general staff role-edit/removal workflows, frontend integration, live GCP provisioning/validation, screening ownership/upload metadata API, scanning/transcoding, cleanup/retention jobs, edge rate limiting and production monitoring. Every new provisioned account receives `customer` only. There is no public staff registration or arbitrary role-changing API; staff access is granted only through operator bootstrap or a Super Admin invitation. No passwords are stored or proxied. NIC/payment/booking services remain separate future work.
+**Not yet implemented:** general staff role-edit/removal workflows, live GCP provisioning/validation, trusted scanning, screening video policies, scanning/transcoding, cleanup/retention jobs, edge rate limiting and production monitoring. Every new provisioned account receives `customer` only. There is no public staff registration or arbitrary role-changing API; staff access is granted only through operator bootstrap or a Super Admin invitation. No passwords are stored or proxied. NIC/payment/booking services remain separate future work.
 
 ## Local setup
 
@@ -100,3 +100,8 @@ docker run --rm -p 127.0.0.1:8080:8080 mini-theater-auth:dev
 No configuration is baked into the image. Provide runtime settings/secrets through the chosen environment. Do not run migrations automatically in every Cloud Run instance; use a separately authorized migration job.
 
 See [architecture and decisions](docs/ARCHITECTURE.md) and [initial delivery results](docs/IMPLEMENTATION_REPORT.md). Frontend source/data is intentionally not included in this repository.
+
+
+## Business integration increment (17 December 2026)
+
+The same deployment unit now contains separated document, profile/identity, booking, simulated payment/refund, event-ledger benefit and representative catalogue modules. Existing auth contracts remain unchanged. Apply additive migrations0003–0006. No demo users are seeded in runtime and no browser records are imported. See [API contracts](docs/BUSINESS_API.md), [development setup](docs/GCP_DEVELOPMENT_SETUP.md), [coverage](docs/MODULE_INVENTORY.md) and [validation/limitations](docs/INTEGRATION_REPORT.md). Many advanced administration engines remain partial; realGCP and scanner acceptance are blocked.

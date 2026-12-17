@@ -1,0 +1,470 @@
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from app import business as b
+from app.documents import Upload
+from app.models import Account, now
+from tests.conftest import login
+from tests.test_auth import headers
+
+pytest_plugins = ["tests.test_documents"]
+
+
+def post(c, path, body):
+    if path == "/bookings" and "quote_fingerprint" not in body:
+        quoted = c.post("/api/business/v1/availability", json=body, headers=headers(c))
+        if quoted.status_code == 200:
+            body = {**body, "quote_fingerprint": quoted.json()["quote"]["fingerprint"]}
+    return c.post("/api/business/v1" + path, json=body, headers=headers(c))
+
+
+def staff(c, provider, factory):
+    provider.identity = replace(
+        provider.identity, second_factor=True, auth_time=int(now().timestamp())
+    )
+    with factory() as db:
+        actor = db.scalar(select(Account).where(Account.provider_uid == provider.identity.uid))
+        actor.roles = ["customer", "super_admin"]
+        db.commit()
+
+
+def setup(documents):
+    c, factory, provider, storage, scan = documents
+    login(c)
+    staff(c, provider, factory)
+    room = post(
+        c,
+        "/admin/rooms",
+        {
+            "name": "Synthetic cinema",
+            "description": "Test only",
+            "capacity": 8,
+            "hourly_minor": 300000,
+            "opening": [{"weekday": i, "start_minute": 0, "end_minute": 1440} for i in range(7)],
+            "extras": [{"id": "snack", "name": "Synthetic snack", "amount_minor": 50000}],
+            "buffer_minutes": 15,
+        },
+    ).json()
+    profile = {
+        "first_name": "Sample",
+        "last_name": "Person",
+        "birth_date": "1990-01-01",
+        "synthetic_nic": "DEMO-TEST123",
+        "synthetic_data": True,
+    }
+    assert post(c, "/profile", profile).status_code == 200
+    with factory() as db:
+        actor = db.scalar(select(Account))
+        for side in ["front", "back"]:
+            db.add(
+                Upload(
+                    id=side,
+                    owner_id=actor.id,
+                    purpose="identity_" + side,
+                    bucket="synthetic-private",
+                    object_key="quarantine/" + side,
+                    content_type="application/pdf",
+                    size=100,
+                    status="READY",
+                    generation=7,
+                    crc32c="test",
+                    expires_at=now() + timedelta(minutes=10),
+                )
+            )
+        db.commit()
+    return c, factory, provider, room, profile
+
+
+def verify(c, **change):
+    return post(
+        c,
+        "/identity/submit",
+        {
+            "front_id": "front",
+            "back_id": "back",
+            "extracted_first_name": "Sample",
+            "extracted_last_name": "Person",
+            "extracted_birth_date": "1990-01-01",
+            "extracted_synthetic_nic": "DEMO-TEST123",
+            "simulated": True,
+            **change,
+        },
+    )
+
+
+def request(room, **change):
+    start = (datetime.now(UTC) + timedelta(days=3)).replace(
+        hour=10, minute=0, second=0, microsecond=0
+    )
+    # 10UTC aligns with the venue's30minute slots.
+    return {
+        "room_id": room["id"],
+        "start_at": start.isoformat(),
+        "duration_minutes": 60,
+        "guests": 2,
+        "services": ["snack"],
+        "idempotency_key": uuid4().hex,
+        **change,
+    }
+
+
+def approve_fixture(c, factory, room):
+    verify(c)
+    booking = post(c, "/bookings", request(room)).json()
+    with factory() as db:
+        actor = db.scalar(select(Account))
+        db.add(
+            Upload(
+                id="slip",
+                owner_id=actor.id,
+                purpose="payment_slip",
+                bucket="synthetic-private",
+                object_key="quarantine/slip",
+                content_type="application/pdf",
+                size=100,
+                status="READY",
+                generation=7,
+                crc32c="test",
+                expires_at=now() + timedelta(minutes=10),
+            )
+        )
+        db.commit()
+    assert post(c, f"/bookings/{booking['id']}/payment", {"upload_id": "slip"}).status_code == 200
+    return booking
+
+
+def test_identity_gates_profiles_and_reviews(documents):
+    c, factory, provider, room, profile = setup(documents)
+    assert post(c, "/bookings", request(room)).status_code == 403
+    assert verify(c, extracted_first_name="Mismatch").json()["identity_status"] == b.STATES[5]
+    assert post(c, "/bookings", request(room)).status_code == 403
+    assert verify(c).json()["booking_eligible"] is True
+    principal = c.get("/api/auth/v1/me").json()
+    assert post(
+        c, "/admin/identity/" + principal["id"], {"status": b.STATES[7], "reason": "Review started"}
+    ).json()["booking_eligible"]
+    assert post(
+        c,
+        "/admin/identity/" + principal["id"],
+        {"status": b.STATES[10], "reason": "Sample approved"},
+    ).json()["booking_eligible"]
+    booking = post(c, "/bookings", request(room))
+    assert booking.status_code == 201
+    assert (
+        post(
+            c,
+            "/admin/identity/" + principal["id"],
+            {"status": "REVOKED", "reason": "Sample revoke"},
+        ).status_code
+        == 200
+    )
+    assert post(c, "/bookings", request(room)).status_code == 403
+    assert c.get("/api/business/v1/bookings").json()[0]["id"] == booking.json()["id"]
+    assert (
+        post(c, "/profile", {**profile, "last_name": "Changed"}).json()["identity_status"]
+        == "NOT VERIFIED"
+    )
+
+
+def test_reservation_pricing_idempotency_conflict_expiry_and_buffer(documents):
+    c, factory, _, room, _ = setup(documents)
+    verify(c)
+    body = request(room)
+    result = post(c, "/bookings", body)
+    assert result.status_code == 201, result.text
+    row = result.json()
+    assert row["quote"]["total_minor"] == 350000
+    assert post(c, "/bookings", body).json()["id"] == row["id"]
+    assert post(c, "/bookings", {**body, "guests": 3}).status_code == 409
+    assert post(c, "/bookings", request(room)).json()["code"] == "reservation_conflict"
+    start = datetime.fromisoformat(body["start_at"]) + timedelta(minutes=60)
+    assert post(c, "/bookings", request(room, start_at=start.isoformat())).status_code == 409
+    with factory() as db:
+        db.get(b.Booking, row["id"]).expires_at = now() - timedelta(seconds=1)
+        db.commit()
+    assert c.get("/api/business/v1/bookings").json()[0]["status"] == "EXPIRED"
+    assert post(c, "/bookings", request(room)).status_code == 201
+
+
+def test_payment_reject_resubmit_approve_invoice_and_synchronization(documents):
+    c, factory, _, room, _ = setup(documents)
+    booking = approve_fixture(c, factory, room)
+    key = booking["id"]
+    review_url = f"/admin/bookings/{key}/payment"
+    assert (
+        post(c, review_url, {"approve": False, "reason": "Not readable"}).json()["status"]
+        == "PAYMENT_REJECTED"
+    )
+    assert post(c, f"/bookings/{key}/payment", {"upload_id": "slip"}).status_code == 409
+    with factory() as db:
+        old = db.get(Upload, "slip")
+        db.add(
+            Upload(
+                id="slip2",
+                owner_id=old.owner_id,
+                purpose=old.purpose,
+                bucket=old.bucket,
+                object_key="quarantine/slip2",
+                content_type=old.content_type,
+                size=100,
+                status="READY",
+                generation=7,
+                crc32c="test",
+                expires_at=old.expires_at,
+            )
+        )
+        db.commit()
+    assert (
+        post(c, f"/bookings/{key}/payment", {"upload_id": "slip2"}).json()["status"]
+        == "PENDING_REVIEW"
+    )
+    approved = post(c, review_url, {"approve": True, "reason": "Synthetic approved"}).json()
+    assert approved["status"] == "CONFIRMED"
+    assert (
+        post(c, review_url, {"approve": True, "reason": "Retry"}).json()["invoice"]
+        == approved["invoice"]
+    )
+    pdf = c.get(f"/api/business/v1/bookings/{key}/invoice")
+    assert pdf.content.startswith(b"%PDF-1.4") and b"startxref" in pdf.content
+    events = c.get("/api/business/v1/events").json()
+    assert events["points_balance"] == 35
+    totals = c.get("/api/business/v1/admin/dashboard").json()
+    assert totals["income_minor"] == 350000
+    assert totals["pending_review"] == 0
+    assert sum(e["kind"] == "income" for e in events["events"]) == 1
+
+
+def test_refund_reservation_completion_partial_cumulative_reversal(documents):
+    c, factory, _, room, _ = setup(documents)
+    booking = approve_fixture(c, factory, room)
+    key = booking["id"]
+    original = post(
+        c, f"/admin/bookings/{key}/payment", {"approve": True, "reason": "Approved"}
+    ).json()["invoice"]
+
+    def refund(amount):
+        result = post(
+            c, f"/bookings/{key}/refunds", {"amount_minor": amount, "reason": "Synthetic request"}
+        )
+        assert result.status_code == 200, result.text
+        return result.json()["id"]
+
+    def action(key, action, amount=0):
+        return post(
+            c,
+            f"/refunds/{key}/actions",
+            {"action": action, "amount_minor": amount, "reason": "Test review"},
+        )
+
+    first = refund(100000)
+    assert (
+        post(c, f"/bookings/{key}/refunds", {"amount_minor": 1, "reason": "Duplicate"}).status_code
+        == 409
+    )
+    assert action(first, "approve", 100000).json()["status"] == "APPROVED"
+    assert c.get("/api/business/v1/admin/dashboard").json()["refund_minor"] == 0
+    assert action(first, "complete").json()["status"] == "COMPLETED"
+    assert action(first, "complete").status_code == 200
+    assert c.get("/api/business/v1/events").json()["points_balance"] == 25
+    second = refund(250000)
+    assert action(second, "approve", 250000).status_code == 200
+    assert action(second, "complete").status_code == 200
+    assert c.get("/api/business/v1/events").json()["points_balance"] == 0
+    assert c.get("/api/business/v1/admin/dashboard").json()["net_minor"] == 0
+    assert (
+        post(
+            c, f"/bookings/{key}/refunds", {"amount_minor": 1, "reason": "Over refund"}
+        ).status_code
+        == 422
+    )
+    assert c.get("/api/business/v1/bookings").json()[0]["invoice"] == original
+
+
+def test_pending_review_lock_and_cancellation_preserve_financial_records(documents):
+    c, factory, _, room, _ = setup(documents)
+    booking = approve_fixture(c, factory, room)
+    key = booking["id"]
+    with factory() as db:
+        db.get(b.Booking, key).expires_at = now() - timedelta(hours=1)
+        db.commit()
+    assert post(c, "/bookings", request(room)).status_code == 409
+    assert (
+        post(
+            c, f"/admin/bookings/{key}/payment", {"approve": True, "reason": "Approved"}
+        ).status_code
+        == 200
+    )
+    assert (
+        post(
+            c, f"/bookings/{key}/actions", {"action": "complete", "reason": "Too early"}
+        ).status_code
+        == 409
+    )
+    assert (
+        post(
+            c, f"/bookings/{key}/actions", {"action": "cancel", "reason": "Test cancel"}
+        ).status_code
+        == 200
+    )
+    assert c.get("/api/business/v1/admin/dashboard").json()["income_minor"] == 350000
+    assert c.get("/api/business/v1/admin/dashboard").json()["refund_minor"] == 0
+
+
+def test_rewards_balance_duplicate_redemption_and_refund_obligation(documents):
+    c, factory, _, room, _ = setup(documents)
+    booking = approve_fixture(c, factory, room)
+    post(c, f"/admin/bookings/{booking['id']}/payment", {"approve": True, "reason": "Approved"})
+    reward_body = {
+        "name": "Synthetic reward",
+        "description": "Simulated fulfilment",
+        "points": 20,
+        "quantity": 10,
+        "valid_from": (now() - timedelta(days=1)).isoformat(),
+        "valid_until": (now() + timedelta(days=10)).isoformat(),
+    }
+    reward = post(c, "/admin/rewards", reward_body)
+    assert reward.status_code == 201, reward.text
+    key = reward.json()["id"]
+    body = {"idempotency_key": uuid4().hex}
+    assert post(c, f"/rewards/{key}/redeem", body).status_code == 200
+    assert post(c, f"/rewards/{key}/redeem", body).status_code == 200
+    assert c.get("/api/business/v1/events").json()["points_balance"] == 15
+    assert post(c, f"/rewards/{key}/redeem", {"idempotency_key": uuid4().hex}).status_code == 409
+    refund = post(
+        c, f"/bookings/{booking['id']}/refunds", {"amount_minor": 350000, "reason": "Full test"}
+    ).json()
+    post(
+        c,
+        f"/refunds/{refund['id']}/actions",
+        {"action": "approve", "amount_minor": 350000, "reason": "Approve"},
+    )
+    assert c.get("/api/business/v1/events").json()["points_balance"] == 15
+    post(c, f"/refunds/{refund['id']}/actions", {"action": "complete", "reason": "Complete"})
+    points = c.get("/api/business/v1/events").json()
+    assert points["points_balance"] == -20 and points["points_obligation"] == 20
+    assert post(c, f"/rewards/{key}/redeem", {"idempotency_key": uuid4().hex}).status_code == 409
+
+
+def test_referral_cycle_and_qualifying_award_once(documents):
+    c, factory, provider, room, _ = setup(documents)
+    me = c.get("/api/auth/v1/me").json()["id"]
+    assert post(c, "/admin/configuration", {"direct_referral_points": 10}).status_code == 200
+    with factory() as db:
+        referrer = Account(
+            id="referrer",
+            project_id="synthetic-project",
+            tenant_id="",
+            provider_uid="synthetic-referrer",
+            email="referrer@example.test",
+            active=True,
+            roles=["customer"],
+        )
+        db.add(referrer)
+        db.commit()
+    assert post(c, "/referrals", {"referrer_account_id": me}).status_code == 409
+    assert post(c, "/referrals", {"referrer_account_id": "referrer"}).status_code == 200
+    assert post(c, "/referrals", {"referrer_account_id": "referrer"}).status_code == 409
+    booking = approve_fixture(c, factory, room)
+    post(c, f"/admin/bookings/{booking['id']}/payment", {"approve": True, "reason": "Approved"})
+    post(c, f"/admin/bookings/{booking['id']}/payment", {"approve": True, "reason": "Retry"})
+    with factory() as db:
+        referral = db.get(b.Event, "referral:" + me)
+        assert referral.points == 10 and referral.account_id == "referrer"
+    provider.identity = replace(
+        provider.identity, uid="synthetic-referrer", email="referrer@example.test"
+    )
+    login(c)
+    assert post(c, "/referrals", {"referrer_account_id": me}).status_code == 409
+
+
+def test_catalogue_publication_and_append_only_journal(documents):
+    c, factory, provider, room, _ = setup(documents)
+    row = post(
+        c,
+        "/admin/catalogues/offers",
+        {"name": "Synthetic offer", "description": "Representative", "active": True},
+    ).json()
+    assert row["published"] == {}
+    key = row["id"]
+    result = post(c, f"/admin/catalogues/offers/{key}/publish", {}).json()
+    assert result["published"]["name"] == "Synthetic offer"
+    assert result["operational_engine_connected"] is False
+    post(c, f"/admin/catalogues/offers/{key}", {"name": "Edited draft", "description": "Draft"})
+    assert (
+        c.get("/api/business/v1/admin/catalogues/offers").json()["records"][0]["published"]["name"]
+        == "Synthetic offer"
+    )
+    body = {
+        "kind": "expense",
+        "amount_minor": 10000,
+        "description": "Synthetic expense",
+        "category": "Demo",
+        "idempotency_key": uuid4().hex,
+        "simulated": True,
+    }
+    assert post(c, "/admin/journal", body).status_code == 200
+    assert post(c, "/admin/journal", body).status_code == 200
+    assert c.get("/api/business/v1/admin/dashboard").json()["net_minor"] == -10000
+    assert post(c, "/admin/journal", {**body, "amount_minor": 20000}).status_code == 409
+    assert c.get("/api/business/v1/payment-instructions").json()["simulated_only"] is True
+    with factory() as db:
+        actor = db.scalar(select(Account))
+        actor.roles = ["customer"]
+        db.commit()
+    assert c.get("/api/business/v1/admin/dashboard").status_code == 403
+    assert post(c, "/admin/journal", {**body, "idempotency_key": uuid4().hex}).status_code == 403
+
+
+def test_quote_configuration_changes_require_explicit_recheck(documents):
+    c, factory, _, room, _ = setup(documents)
+    verify(c)
+    body = request(room)
+    result = post(c, "/availability", body).json()
+    accepted = {**body, "quote_fingerprint": result["quote"]["fingerprint"]}
+    with factory() as db:
+        record = db.get(b.Room, room["id"])
+        record.data = {**record.data, "hourly_minor": 400000}
+        db.commit()
+    response = c.post("/api/business/v1/bookings", json=accepted, headers=headers(c))
+    assert response.status_code == 409 and response.json()["code"] == "quote_changed"
+    current = post(c, "/availability", body).json()["quote"]
+    row = c.post(
+        "/api/business/v1/bookings",
+        headers=headers(c),
+        json={**body, "quote_fingerprint": current["fingerprint"]},
+    ).json()
+    assert row["quote"]["total_minor"] == 450000
+    assert row["expires_at"].endswith("Z") or row["expires_at"].endswith("+00:00")
+
+
+def test_refund_eligibility_caps_and_active_policy_snapshots(documents):
+    c, factory, _, room, _ = setup(documents)
+    booking = approve_fixture(c, factory, room)
+    key = booking["id"]
+    post(c, f"/admin/bookings/{key}/payment", {"approve": True, "reason": "Approved"})
+    assert (
+        post(c, "/admin/configuration", {"non_refundable_room_ids": [room["id"]]}).status_code
+        == 200
+    )
+    assert (
+        post(c, f"/bookings/{key}/refunds", {"amount_minor": 100000, "reason": "Test"}).status_code
+        == 409
+    )
+    post(c, "/admin/configuration", {"max_refund_percent": 50})
+    assert (
+        post(c, f"/bookings/{key}/refunds", {"amount_minor": 200000, "reason": "Test"}).status_code
+        == 422
+    )
+    refund = post(c, f"/bookings/{key}/refunds", {"amount_minor": 100000, "reason": "Test"}).json()
+    post(c, "/admin/configuration", {"refunds_enabled": False})
+    # Prospective config change cannot silently replace an active request policy.
+    result = post(
+        c,
+        f"/refunds/{refund['id']}/actions",
+        {"action": "approve", "amount_minor": 100000, "reason": "Approved snapshot"},
+    )
+    assert result.status_code == 200
+    assert result.json()["policy"]["max_refund_percent"] == 50
