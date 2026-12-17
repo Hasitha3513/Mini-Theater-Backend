@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from datetime import date, timedelta
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Query, Response
 from pydantic import Field
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 from app import business as b
 from app.config import Settings
 from app.documents import Upload
+from app.errors import ServiceError
 from app.identity import Identity
 from app.models import Account, LoginSession, identifier, now
 from app.onboarding import administrator
@@ -346,24 +348,62 @@ def install_business(
         db.commit()
         return body.model_dump()
 
-    @app.post("/api/business/v1/availability", dependencies=[Depends(csrf)])
-    def availability(body: b.BookingInput, db: Db, principal: Current) -> dict[str, Any]:
-        room = b.room_for(db, body.room_id, principal[0])
-        accepted = b.quote(db, room, body, principal[0])
+    def slot_available(db: Session, room: b.Room, body: b.BookingInput) -> bool:
         buffer = timedelta(minutes=room.data["buffer_minutes"])
         end = body.start_at + timedelta(minutes=body.duration_minutes)
-        overlaps = db.scalar(
-            select(b.Booking).where(
-                b.Booking.room_id == room.id,
-                b.Booking.blocked_start < end + buffer,
-                b.Booking.blocked_end > body.start_at - buffer,
-                (
-                    (b.Booking.status.in_(["PENDING_REVIEW", "PAYMENT_REJECTED", "CONFIRMED"]))
-                    | ((b.Booking.status == "HELD") & (b.Booking.expires_at > now()))
-                ),
+        return (
+            db.scalar(
+                select(b.Booking).where(
+                    b.Booking.room_id == room.id,
+                    b.Booking.blocked_start < end + buffer,
+                    b.Booking.blocked_end > body.start_at - buffer,
+                    (
+                        (b.Booking.status.in_(["PENDING_REVIEW", "PAYMENT_REJECTED", "CONFIRMED"]))
+                        | ((b.Booking.status == "HELD") & (b.Booking.expires_at > now()))
+                    ),
+                )
             )
+            is None
         )
-        return {"available": overlaps is None, "quote": public_quote(accepted), "server_now": now()}
+
+    @app.post("/api/business/v1/availability", dependencies=[Depends(csrf)])
+    def availability(body: b.BookingInput, db: Db, principal: Current) -> dict[str, Any]:
+        room = b.room_for(db, body.room_id, principal[0], lock=False)
+        accepted = b.quote(db, room, body, principal[0])
+        return {
+            "available": slot_available(db, room, body),
+            "quote": public_quote(accepted),
+            "server_now": now(),
+        }
+
+    @app.post("/api/business/v1/availability/offer-slots", dependencies=[Depends(csrf)])
+    def offer_slots(body: b.BookingInput, db: Db, principal: Current) -> list[dict[str, Any]]:
+        actor = principal[0]
+        room = b.room_for(db, body.room_id, actor, lock=False)
+        zone = ZoneInfo("Asia/Colombo")
+        start = body.start_at.astimezone(zone)
+        step = int(room.data.get("step_minutes", 30))
+        slots = []
+        for index in range(8):
+            candidate = start + timedelta(minutes=index * step)
+            if candidate.date() != start.date():
+                break
+            selection = body.model_copy(update={"start_at": candidate})
+            try:
+                result = b.quote(db, room, selection, actor)
+            except ServiceError as error:
+                if error.code not in {
+                    "outside_hours",
+                    "room_closed",
+                    "room_unavailable",
+                    "discount_invalid",
+                }:
+                    raise
+                continue
+            offer = result.get("applied_offer")
+            if offer and slot_available(db, room, selection):
+                slots.append({"start_at": candidate, "offer": offer})
+        return slots
 
     @app.post("/api/business/v1/bookings", dependencies=[Depends(csrf)], status_code=201)
     def create_booking(body: b.BookingInput, db: Db, principal: Current) -> dict[str, Any]:

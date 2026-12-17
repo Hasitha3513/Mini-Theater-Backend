@@ -376,14 +376,22 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
     if body.discount_code and not any(r.code == body.discount_code for r in discounts):
         fail("discount_invalid", "Discount code is not eligible", 422)
     candidates: list[tuple[int, int, str, int, str | None]] = [
-        (-r.priority, 0, r.id, r.percent, None) for r in discounts
+        (-r.priority, 0, r.id, money(Decimal(base) * r.percent / 100), None) for r in discounts
     ]
     candidates.extend(
-        (-rule.priority, int(rule.room_id is None), offer.id, rule.percent, offer.published["name"])
-        for offer, rule in eligible_offers(db, room, start)
+        (
+            -rule.priority,
+            int(rule.room_id is None),
+            offer.id,
+            money(Decimal(base) * rule.percent / 100)
+            if rule.percent
+            else min(base, rule.fixed_minor or 0),
+            offer.published["name"],
+        )
+        for offer, rule in eligible_offers(db, room, start, actor)
     )
     chosen = min(candidates, key=lambda item: item[:3]) if candidates else None
-    discount = money(Decimal(base) * chosen[3] / 100) if chosen else 0
+    discount = chosen[3] if chosen else 0
     lines: list[dict[str, Any]] = [
         {"name": "Room", "amount_minor": base},
         {"name": "Discount", "amount_minor": -discount},
@@ -423,6 +431,10 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
 def reserve(db: Session, actor: Account, body: BookingInput) -> Booking:
     # Owner then room lock order is shared with mutations.
     db.refresh(actor, with_for_update=True)
+    from app.operations import lock_offer_usage
+
+    # A tenant-wide offer budget can be shared by different rooms.
+    lock_offer_usage(db, actor.project_id, actor.tenant_id)
     room = room_for(db, body.room_id, actor)
     existing = db.scalar(
         select(Booking).where(

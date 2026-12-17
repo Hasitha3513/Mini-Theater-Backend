@@ -623,3 +623,63 @@ def test_published_offer_commercial_quote_lifecycle(documents):
         c, "/bookings", {**booking_request, "quote_fingerprint": quote["fingerprint"]}
     ).json()
     assert retry["quote"] == hold["quote"]
+
+
+def test_offer_tier_recurring_fixed_slot_and_consumption(documents):
+    from zoneinfo import ZoneInfo
+
+    c, factory, _, room, _ = setup(documents)
+    verify(c)
+    selection = request(room)
+    start = datetime.fromisoformat(selection["start_at"]).astimezone(ZoneInfo("Asia/Colombo"))
+    minute = start.hour * 60 + start.minute
+    offer = post(
+        c,
+        "/admin/catalogues/offers",
+        {
+            "name": "Gold session",
+            "description": "Synthetic test",
+            "active": True,
+            "pricing": {
+                "fixed_minor": 1000000,
+                "priority": 50,
+                "starts_at": (start - timedelta(days=1)).isoformat(),
+                "ends_at": (start + timedelta(days=9)).isoformat(),
+                "tier": "gold",
+                "max_uses": 1,
+                "recurring": {
+                    "weekdays": [start.weekday()],
+                    "start_minute": minute,
+                    "end_minute": minute + 30,
+                },
+            },
+        },
+    ).json()
+    assert post(c, f"/admin/catalogues/offers/{offer['id']}/publish", {}).status_code == 200
+    assert "applied_offer" not in post(c, "/availability", selection).json()["quote"]
+    assert post(c, "/availability/offer-slots", selection).json() == []
+    with factory.begin() as db:
+        actor = db.scalar(select(Account))
+        b.event(db, "test-gold-earned", actor.id, "points_earned", points=500)
+        b.event(db, "test-gold-spent", actor.id, "points_redeemed", points=-500)
+    quote = post(c, "/availability", selection).json()["quote"]
+    assert quote["applied_offer"]["id"] == offer["id"]
+    assert (
+        next(line["amount_minor"] for line in quote["lines"] if line["name"] == "Discount")
+        == -300000
+    )
+    assert (
+        post(c, "/availability/offer-slots", selection).json()[0]["offer"] == quote["applied_offer"]
+    )
+    next_day = {**selection, "start_at": (start + timedelta(days=1)).isoformat()}
+    assert post(c, "/availability/offer-slots", next_day).json() == []
+    next_week = {**selection, "start_at": (start + timedelta(days=7)).isoformat()}
+    assert (
+        post(c, "/availability/offer-slots", next_week).json()[0]["offer"] == quote["applied_offer"]
+    )
+    accepted = {**selection, "quote_fingerprint": quote["fingerprint"]}
+    first = post(c, "/bookings", accepted)
+    assert first.status_code == 201
+    assert post(c, "/bookings", accepted).json()["id"] == first.json()["id"]
+    assert post(c, "/availability/offer-slots", next_week).json() == []
+    assert "applied_offer" not in post(c, "/availability", next_week).json()["quote"]

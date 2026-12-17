@@ -5,8 +5,9 @@ These are deliberately not represented as complete marketing/CMS/accounting engi
 
 import hashlib
 from collections.abc import Callable, Iterator
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Query
 from pydantic import AwareDatetime, Field, model_validator
@@ -48,18 +49,110 @@ class Catalogue(Base):
     published: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
 
+OfferTier = Literal["bronze", "silver", "gold", "platinum"]
+VENUE = ZoneInfo("Asia/Colombo")
+TIER_THRESHOLDS: tuple[tuple[int, OfferTier], ...] = (
+    (1000, "platinum"),
+    (500, "gold"),
+    (200, "silver"),
+    (0, "bronze"),
+)
+
+
+class OfferRecurrence(b.Strict):
+    weekdays: list[Annotated[int, Field(ge=0, le=6, strict=True)]] = Field(
+        min_length=1, max_length=7
+    )
+    start_minute: int = Field(ge=0, lt=1440, strict=True)
+    end_minute: int = Field(gt=0, le=1440, strict=True)
+
+    @model_validator(mode="after")
+    def window(self) -> "OfferRecurrence":
+        if self.end_minute <= self.start_minute or len(set(self.weekdays)) != len(self.weekdays):
+            raise ValueError("Choose distinct weekdays and an ordered time window")
+        return self
+
+
 class OfferPricing(b.Strict):
-    percent: int = Field(gt=0, le=100, strict=True)
+    percent: int | None = Field(default=None, gt=0, le=100, strict=True)
+    fixed_minor: int | None = Field(default=None, gt=0, le=100000000, strict=True)
     priority: int = Field(ge=0, le=10000, strict=True)
     starts_at: AwareDatetime
     ends_at: AwareDatetime
     room_id: str | None = Field(default=None, min_length=1, max_length=36)
+    tier: OfferTier | None = None
+    recurring: OfferRecurrence | None = None
+    max_uses: int | None = Field(default=None, gt=0, le=1000000, strict=True)
 
     @model_validator(mode="after")
     def window(self) -> "OfferPricing":
         if self.ends_at <= self.starts_at:
             raise ValueError("Offer end must follow its start")
+        if (self.percent is None) == (self.fixed_minor is None):
+            raise ValueError("Select one percentage or fixed discount")
         return self
+
+
+def lock_offer_usage(db: Session, project_id: str, tenant_id: str) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        scope = hashlib.sha256(repr(("offer-publication", project_id, tenant_id)).encode()).digest()
+        db.execute(select(func.pg_advisory_xact_lock(int.from_bytes(scope[:8], signed=True))))
+
+
+def offer_tier(db: Session, actor: Account) -> OfferTier:
+    points = db.scalar(
+        select(func.coalesce(func.sum(b.Event.points), 0)).where(
+            b.Event.account_id == actor.id,
+            b.Event.kind.in_(["points_earned", "points_reversed", "referral_qualified"]),
+        )
+    )
+    total = max(0, points or 0)
+    return next(tier for minimum, tier in TIER_THRESHOLDS if total >= minimum)
+
+
+def offer_uses(db: Session, offer: Catalogue) -> int:
+    return (
+        db.scalar(
+            select(func.count())
+            .select_from(b.Booking)
+            .join(b.Room)
+            .where(
+                b.Room.project_id == offer.project_id,
+                b.Room.tenant_id == offer.tenant_id,
+                b.Booking.quote["applied_offer"]["id"].as_string() == offer.id,
+            )
+        )
+        or 0
+    )
+
+
+def recurring_window(rule: OfferPricing, day: datetime) -> tuple[datetime, datetime]:
+    if not rule.recurring:
+        return day, day + timedelta(days=1)
+    if day.weekday() not in rule.recurring.weekdays:
+        return day, day
+    return (
+        day + timedelta(minutes=rule.recurring.start_minute),
+        day + timedelta(minutes=rule.recurring.end_minute),
+    )
+
+
+def offer_windows_overlap(left: OfferPricing, right: OfferPricing) -> bool:
+    start = max(left.starts_at, right.starts_at).astimezone(VENUE)
+    end = min(left.ends_at, right.ends_at).astimezone(VENUE)
+    if start >= end:
+        return False
+    day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    # The first day may be clipped. Check the following full weekly cycle.
+    for _ in range(8):
+        if day >= end:
+            break
+        left_start, left_end = recurring_window(left, day)
+        right_start, right_end = recurring_window(right, day)
+        if max(start, left_start, right_start) < min(end, left_end, right_end):
+            return True
+        day += timedelta(days=1)
+    return False
 
 
 def active_offer_records(db: Session, project_id: str, tenant_id: str) -> list[Catalogue]:
@@ -77,13 +170,27 @@ def active_offer_records(db: Session, project_id: str, tenant_id: str) -> list[C
 
 
 def eligible_offers(
-    db: Session, room: b.Room, start: datetime
+    db: Session, room: b.Room, start: datetime, actor: Account
 ) -> list[tuple[Catalogue, OfferPricing]]:
     result = []
+    tier: OfferTier | None = None
+    local = start.astimezone(VENUE)
+    day = local.replace(hour=0, minute=0, second=0, microsecond=0)
     for row in active_offer_records(db, room.project_id, room.tenant_id):
         rule = OfferPricing.model_validate(row.published["pricing"])
-        if rule.room_id in (None, room.id) and rule.starts_at <= start < rule.ends_at:
-            result.append((row, rule))
+        if rule.room_id not in (None, room.id) or not rule.starts_at <= start < rule.ends_at:
+            continue
+        left, right = recurring_window(rule, day)
+        if not left <= local < right:
+            continue
+        if rule.tier is not None:
+            if tier is None:
+                tier = offer_tier(db, actor)
+            if rule.tier != tier:
+                continue
+        if rule.max_uses is not None and offer_uses(db, row) >= rule.max_uses:
+            continue
+        result.append((row, rule))
     return result
 
 
@@ -92,6 +199,7 @@ class CatalogueInput(b.Strict):
     description: str = Field(min_length=1, max_length=2000)
     active: bool = False
     pricing: OfferPricing | None = None
+    image_asset: str | None = Field(default=None, pattern=r"^/images/room-[1-6]\.webp$")
     # Structured plain text only. No arbitrary executable HTML/JS or external CTA.
 
 
@@ -120,6 +228,8 @@ def install_operations(
     def catalogue_draft(
         kind: str, body: CatalogueInput, db: Session, owner: Account
     ) -> dict[str, Any]:
+        if body.image_asset is not None and kind != "offers":
+            b.fail("offer_image_scope", "Only offers can use the catalogue image field", 422)
         if body.pricing is not None:
             if kind != "offers":
                 b.fail("offer_pricing_scope", "Only offers can have pricing", 422)
@@ -128,11 +238,7 @@ def install_operations(
         return body.model_dump(mode="json", exclude_none=True)
 
     def lock_offer_publication(db: Session) -> None:
-        if db.get_bind().dialect.name == "postgresql":
-            scope = hashlib.sha256(
-                repr(("offer-publication", config.project_id, config.tenant_id)).encode()
-            ).digest()
-            db.execute(select(func.pg_advisory_xact_lock(int.from_bytes(scope[:8], signed=True))))
+        lock_offer_usage(db, config.project_id, config.tenant_id)
         # Hold creation locks its room before repricing. Changes to globally scoped
         # offers must serialize against any room covered by the old or new snapshot.
         db.scalars(
@@ -153,8 +259,8 @@ def install_operations(
             if (
                 rule.priority == previous.priority
                 and rule.room_id == previous.room_id
-                and rule.starts_at < previous.ends_at
-                and previous.starts_at < rule.ends_at
+                and rule.tier == previous.tier
+                and offer_windows_overlap(rule, previous)
             ):
                 b.fail("offer_overlap", "An offer with this scope and priority already overlaps")
 
@@ -182,6 +288,11 @@ def install_operations(
                 "id": row.id,
                 "name": row.published["name"],
                 "description": row.published["description"],
+                **(
+                    {"image_asset": row.published["image_asset"]}
+                    if row.published.get("image_asset")
+                    else {}
+                ),
             }
             for row in rows
         ]
