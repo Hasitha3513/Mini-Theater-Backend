@@ -366,15 +366,24 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
     if any(s not in {x.id for x in data.extras} for s in body.services):
         fail("service_missing", "Selected service is unavailable", 422)
     base = money(Decimal(data.hourly_minor) * body.duration_minutes / 60)
+    from app.operations import eligible_offers
+
     discounts = [
         r
         for r in data.discounts
         if r.starts_at <= start < r.ends_at and (not r.code or r.code == body.discount_code)
     ]
-    discounts.sort(key=lambda r: (-r.priority, r.id))
-    discount = money(Decimal(base) * discounts[0].percent / 100) if discounts else 0
     if body.discount_code and not any(r.code == body.discount_code for r in discounts):
         fail("discount_invalid", "Discount code is not eligible", 422)
+    candidates: list[tuple[int, int, str, int, str | None]] = [
+        (-r.priority, 0, r.id, r.percent, None) for r in discounts
+    ]
+    candidates.extend(
+        (-rule.priority, int(rule.room_id is None), offer.id, rule.percent, offer.published["name"])
+        for offer, rule in eligible_offers(db, room, start)
+    )
+    chosen = min(candidates, key=lambda item: item[:3]) if candidates else None
+    discount = money(Decimal(base) * chosen[3] / 100) if chosen else 0
     lines: list[dict[str, Any]] = [
         {"name": "Room", "amount_minor": base},
         {"name": "Discount", "amount_minor": -discount},
@@ -403,6 +412,8 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
         "policy": cfg.model_dump(),
         "simulated_financial_processing": True,
     }
+    if chosen and chosen[4] is not None:
+        accepted["applied_offer"] = {"id": chosen[2], "name": chosen[4]}
     accepted["fingerprint"] = hashlib.sha256(
         json.dumps(accepted, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()

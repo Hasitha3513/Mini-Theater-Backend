@@ -536,3 +536,90 @@ def test_refund_eligibility_caps_and_active_policy_snapshots(documents):
     )
     assert result.status_code == 200
     assert result.json()["policy"]["max_refund_percent"] == 50
+
+
+def test_published_offer_commercial_quote_lifecycle(documents):
+    c, factory, _, room, _ = setup(documents)
+    verify(c)
+    booking_request = request(room)
+    start = datetime.fromisoformat(booking_request["start_at"])
+    base_quote = post(c, "/availability", booking_request).json()["quote"]
+    scoped = {
+        "name": "Room offer",
+        "description": "Synthetic timed offer",
+        "active": True,
+        "pricing": {
+            "percent": 20,
+            "priority": 10,
+            "room_id": room["id"],
+            "starts_at": start.isoformat(),
+            "ends_at": (start + timedelta(hours=1)).isoformat(),
+        },
+    }
+
+    def draft(data):
+        result = post(c, "/admin/catalogues/offers", data)
+        assert result.status_code == 200, result.text
+        return result.json()["id"]
+
+    def publish(record):
+        return post(c, f"/admin/catalogues/offers/{record}/publish", {})
+
+    room_offer = draft(scoped)
+    assert post(c, "/availability", booking_request).json()["quote"] == base_quote
+    assert publish(room_offer).status_code == 200
+    with factory.begin() as db:
+        first_room = db.get(b.Room, room["id"])
+        other_room = b.Room(
+            project_id=first_room.project_id,
+            tenant_id=first_room.tenant_id,
+            data={**first_room.data, "name": "Unaffected room"},
+        )
+        db.add(other_room)
+        db.flush()
+        other_room_id = other_room.id
+    other_quote = post(c, "/availability", {**booking_request, "room_id": other_room_id}).json()[
+        "quote"
+    ]
+    assert "applied_offer" not in other_quote
+    assert publish(draft({**scoped, "name": "Overlap"})).json()["code"] == "offer_overlap"
+    all_rooms = draft(
+        {
+            **scoped,
+            "name": "All rooms offer",
+            "pricing": {**scoped["pricing"], "room_id": None, "percent": 40},
+        }
+    )
+    assert publish(all_rooms).status_code == 200
+    quote = post(c, "/availability", booking_request).json()["quote"]
+    assert quote["applied_offer"] == {"id": room_offer, "name": "Room offer"}
+    assert (
+        next(line["amount_minor"] for line in quote["lines"] if line["name"] == "Discount")
+        == -60000
+    )
+    assert quote["fingerprint"] != base_quote["fingerprint"]
+    assert (
+        post(
+            c, "/bookings", {**booking_request, "quote_fingerprint": base_quote["fingerprint"]}
+        ).json()["code"]
+        == "quote_changed"
+    )
+    outside = {**booking_request, "start_at": (start + timedelta(hours=1)).isoformat()}
+    assert "applied_offer" not in post(c, "/availability", outside).json()["quote"]
+    assert (
+        post(c, f"/admin/catalogues/offers/{room_offer}", {**scoped, "active": False}).status_code
+        == 200
+    )
+    hold = post(
+        c, "/bookings", {**booking_request, "quote_fingerprint": quote["fingerprint"]}
+    ).json()
+    assert hold["quote"]["applied_offer"]["id"] == room_offer
+    assert publish(room_offer).status_code == 200
+    assert (
+        post(c, "/availability", booking_request).json()["quote"]["applied_offer"]["id"]
+        == all_rooms
+    )
+    retry = post(
+        c, "/bookings", {**booking_request, "quote_fingerprint": quote["fingerprint"]}
+    ).json()
+    assert retry["quote"] == hold["quote"]

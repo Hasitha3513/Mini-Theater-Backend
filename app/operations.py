@@ -3,12 +3,14 @@
 These are deliberately not represented as complete marketing/CMS/accounting engines.
 """
 
+import hashlib
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Query
-from pydantic import Field
-from sqlalchemy import JSON, String, select
+from pydantic import AwareDatetime, Field, model_validator
+from sqlalchemy import JSON, String, func, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app import business as b
@@ -46,10 +48,50 @@ class Catalogue(Base):
     published: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
 
+class OfferPricing(b.Strict):
+    percent: int = Field(gt=0, le=100, strict=True)
+    priority: int = Field(ge=0, le=10000, strict=True)
+    starts_at: AwareDatetime
+    ends_at: AwareDatetime
+    room_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+    @model_validator(mode="after")
+    def window(self) -> "OfferPricing":
+        if self.ends_at <= self.starts_at:
+            raise ValueError("Offer end must follow its start")
+        return self
+
+
+def active_offer_records(db: Session, project_id: str, tenant_id: str) -> list[Catalogue]:
+    return list(
+        db.scalars(
+            select(Catalogue).where(
+                Catalogue.project_id == project_id,
+                Catalogue.tenant_id == tenant_id,
+                Catalogue.kind == "offers",
+                Catalogue.published["active"].as_boolean().is_(True),
+                Catalogue.published["pricing"].as_string().is_not(None),
+            )
+        )
+    )
+
+
+def eligible_offers(
+    db: Session, room: b.Room, start: datetime
+) -> list[tuple[Catalogue, OfferPricing]]:
+    result = []
+    for row in active_offer_records(db, room.project_id, room.tenant_id):
+        rule = OfferPricing.model_validate(row.published["pricing"])
+        if rule.room_id in (None, room.id) and rule.starts_at <= start < rule.ends_at:
+            result.append((row, rule))
+    return result
+
+
 class CatalogueInput(b.Strict):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(min_length=1, max_length=2000)
     active: bool = False
+    pricing: OfferPricing | None = None
     # Structured plain text only. No arbitrary executable HTML/JS or external CTA.
 
 
@@ -74,6 +116,47 @@ def install_operations(
 
     def admin(db: Session, actor: tuple[Account, LoginSession, Identity]) -> None:
         administrator(db, actor[0].id, actor[2], config)
+
+    def catalogue_draft(
+        kind: str, body: CatalogueInput, db: Session, owner: Account
+    ) -> dict[str, Any]:
+        if body.pricing is not None:
+            if kind != "offers":
+                b.fail("offer_pricing_scope", "Only offers can have pricing", 422)
+            if body.pricing.room_id:
+                b.room_for(db, body.pricing.room_id, owner, lock=False)
+        return body.model_dump(mode="json", exclude_none=True)
+
+    def lock_offer_publication(db: Session) -> None:
+        if db.get_bind().dialect.name == "postgresql":
+            scope = hashlib.sha256(
+                repr(("offer-publication", config.project_id, config.tenant_id)).encode()
+            ).digest()
+            db.execute(select(func.pg_advisory_xact_lock(int.from_bytes(scope[:8], signed=True))))
+        # Hold creation locks its room before repricing. Changes to globally scoped
+        # offers must serialize against any room covered by the old or new snapshot.
+        db.scalars(
+            select(b.Room.id)
+            .where(b.Room.project_id == config.project_id, b.Room.tenant_id == config.tenant_id)
+            .order_by(b.Room.id)
+            .with_for_update()
+        ).all()
+
+    def validate_offer_publication(db: Session, row: Catalogue) -> None:
+        if not row.data.get("active") or not row.data.get("pricing"):
+            return
+        rule = OfferPricing.model_validate(row.data["pricing"])
+        for other in active_offer_records(db, row.project_id, row.tenant_id):
+            if other.id == row.id:
+                continue
+            previous = OfferPricing.model_validate(other.published["pricing"])
+            if (
+                rule.priority == previous.priority
+                and rule.room_id == previous.room_id
+                and rule.starts_at < previous.ends_at
+                and previous.starts_at < rule.ends_at
+            ):
+                b.fail("offer_overlap", "An offer with this scope and priority already overlaps")
 
     @app.get("/api/business/v1/catalogues/{kind}/published")
     def public_catalogue(
@@ -140,7 +223,7 @@ def install_operations(
             project_id=config.project_id,
             tenant_id=config.tenant_id,
             kind=kind,
-            data=body.model_dump(),
+            data=catalogue_draft(kind, body, db, actor[0]),
         )
         db.add(row)
         db.flush()
@@ -168,7 +251,7 @@ def install_operations(
         if row is None:
             b.fail("catalogue_missing", "Record not found", 404)
         assert row is not None
-        row.data = body.model_dump()
+        row.data = catalogue_draft(kind, body, db, actor[0])
         db.commit()
         return {"id": row.id, "draft": row.data, "published": row.published}
 
@@ -177,6 +260,8 @@ def install_operations(
     )
     def publish(kind: str, record_id: str, db: Db, actor: Current) -> dict[str, Any]:
         admin(db, actor)
+        if kind == "offers":
+            lock_offer_publication(db)
         row = db.scalar(
             select(Catalogue)
             .where(
@@ -190,6 +275,8 @@ def install_operations(
         if row is None:
             b.fail("catalogue_missing", "Record not found", 404)
         assert row is not None
+        if kind == "offers":
+            validate_offer_publication(db, row)
         row.published = dict(row.data)
         b.event(db, identifier(), actor[0].id, "catalogue_published", data={"id": row.id})
         db.commit()
