@@ -8,11 +8,12 @@ FastAPI authentication microservice using **GCP Identity Platform**, **PostgreSQ
 - PostgreSQL accounts, hashed session credentials and redacted success-event audit, with Alembic migration.
 - Current-user lookup, immediate application-session revocation, logout-all/provider revocation and account suspension checks.
 - Server-owned customer/staff roles; staff MFA checks; no client role grants or demo-persona trust.
+- One-time operator bootstrap and single-use, email-bound staff invitations with cancellation/audit.
 - Signed double-submit CSRF and exact HTTPS Origin checks for unsafe operations.
 - GCS resumable quarantine adapter with no-overwrite precondition and object metadata inspection.
 - Typed errors, OpenAPI, health endpoints, dependency locks, non-root Docker image and GitHub checks.
 
-**Not yet implemented:** staff invitation/bootstrap/grant workflows, frontend integration, live GCP provisioning/validation, screening ownership/upload metadata API, scanning/transcoding, cleanup/retention jobs, edge rate limiting and production monitoring. Every new provisioned account receives `customer` only. There is no public staff registration or role-changing API; staff provisioning remains unavailable until the invitation/operator workflow is implemented. No passwords are stored or proxied. NIC/payment/booking services remain separate future work.
+**Not yet implemented:** general staff role-edit/removal workflows, frontend integration, live GCP provisioning/validation, screening ownership/upload metadata API, scanning/transcoding, cleanup/retention jobs, edge rate limiting and production monitoring. Every new provisioned account receives `customer` only. There is no public staff registration or arbitrary role-changing API; staff access is granted only through operator bootstrap or a Super Admin invitation. No passwords are stored or proxied. NIC/payment/booking services remain separate future work.
 
 ## Local setup
 
@@ -47,10 +48,32 @@ Local API: `http://127.0.0.1:8080`; interactive contract: `/docs`. **Cookie logi
 | DELETE | `/api/auth/v1/session` | Idempotent current-session revocation and cookie clearing |
 | POST | `/api/auth/v1/sessions/revoke-all` | Recent-auth requirement, local global revocation, then provider revocation |
 | GET | `/api/auth/v1/staff/access` | Staff permission/MFA guard integration probe; no business approval action |
+| POST | `/api/auth/v1/staff/invitations` | Recent-MFA Super Admin creates an invitation; secret returned once |
+| GET | `/api/auth/v1/staff/invitations` | Super Admin lists metadata only; limit/offset pagination |
+| POST | `/api/auth/v1/staff/invitations/accept` | Intended customer submits invite secret and recent MFA ID token |
+| POST | `/api/auth/v1/staff/invitations/{id}/cancel` | Super Admin cancels a pending invitation |
 
 For unsafe calls send an allowed `Origin` plus `X-CSRF-Token` returned by `/csrf`, and include cookies (`credentials: 'include'`). The browser authenticates with Identity Platform's web SDK using email/password or Google; send its Identity Platform ID token, **not a Google provider access token**. After successful cookie exchange, clear the client SDK session. Sessions do not auto-renew: reauthenticate and exchange when expired. No cookie/token belongs in localStorage or application logs.
 
 Unknown tokens, suspended accounts, missing CSRF, stale login and unverified emails fail closed. Session identity is bound to the account's project/tenant/UID. Email is not used for account linking. Staff requirements are checked against current DB roles on every authenticated request. Global revocation records an account reauthentication cutoff before calling GCP, so provider outages do not leave local sessions valid.
+
+## First administrator and staff onboarding
+
+Apply migration0002 before running the updated service. From a trusted operator terminal with database permissions and authorized ADC:
+
+```sh
+python -m app.bootstrap --uid EXPECTED_IDENTITY_PLATFORM_UID --confirm-project YOUR_PROJECT_ID
+```
+
+The command prompts for a recent, verified-email **MFA-authenticated Identity Platform ID token** using hidden terminal input. Never put the token in command arguments, environment variables, shell history or a pipeline. It must belong to the explicitly named UID in the configured project/tenant. Bootstrap creates/promotes one initial Super Admin and writes a permanent scope marker; repeat/concurrent attempts fail. An existing Super Admin also prevents bootstrap. This is an operator command, not an HTTP endpoint, startup hook or default password. Bootstrap revokes existing application sessions; sign in again with MFA after completion.
+
+A Super Admin with recent MFA can POST an email, role (`payment_reviewer` or `super_admin`) and optional `expires_in_hours` to `/staff/invitations`. Default24h, bounded1–168h, is a provisional security default pending deployment-policy review. The response returns the invitation secret once plus an acceptance URL with the secret in a fragment, never a query string. **The frontend `/staff/accept-invitation` page is not implemented yet**; currently use the API contract. Real invitation emails are not sent. Treat the response/link as confidential, and never send it to analytics/logs. Listing responses contain metadata only; DB stores only the secret digest.
+
+The intended recipient signs in as a customer, obtains a fresh MFA ID token, then POSTs `{"invitation_token":"...","id_token":"..."}` to `/staff/invitations/accept` with their customer cookie, CSRF header and allowed Origin. Only the verified matching email and current UID may consume the invitation. Acceptance atomically grants exactly the invited role, records audit, invalidates previous application sessions and clears the cookie. Reauthenticate to obtain a new staff-duration session; an old customer cookie cannot silently gain staff access. Same-second reauthentication may need a brief retry because authentication time must be later than the revocation cutoff.
+
+Invitations can be cancelled before acceptance. Reissuing to the same normalized email invalidates earlier pending invitations. Expired, cancelled, already-used or wrong-project/tenant invitations fail closed; issuer must still be an active Super Admin at acceptance. Existing staff cannot accept an invitation to replace/downgrade their roles. Account linking by email is never performed.
+
+See [onboarding delivery and tests](docs/STAFF_ONBOARDING.md). Frontend wiring, real provider/MFA setup, delivery and deployment require follow-up work.
 
 ## Screening files
 

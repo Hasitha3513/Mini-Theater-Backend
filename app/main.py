@@ -1,29 +1,72 @@
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app import onboarding
 from app.adapters.gcp_identity import GcpIdentityProvider
 from app.config import Settings
 from app.database import session_factory
 from app.errors import ServiceError
 from app.identity import Identity, IdentityProvider
-from app.models import Account, AuditEvent, LoginSession, now
+from app.models import Account, AuditEvent, LoginSession, StaffInvitation, now
 from app.security import CSRF_COOKIE, SESSION_COOKIE, check_csrf, digest, issue_csrf
 
 
 class SessionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id_token: SecretStr = Field(min_length=1, max_length=16384)
+
+
+class InvitationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=320, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+    role: Literal["payment_reviewer", "super_admin"]
+    expires_in_hours: int = Field(default=24, ge=1, le=168)
+
+    @field_validator("email")
+    @classmethod
+    def normalized_email(cls, value: str) -> str:
+        return onboarding.email_key(value)
+
+
+class InvitationAcceptance(SessionInput):
+    invitation_token: SecretStr = Field(min_length=40, max_length=128)
+
+
+class InvitationView(BaseModel):
+    id: str
+    email: str
+    role: str
+    status: str
+    expires_at: datetime
+
+
+class InvitationCreated(InvitationView):
+    invitation_token: str
+    acceptance_url: str
+
+
+def invitation_view(invitation: StaffInvitation) -> InvitationView:
+    status = invitation.status
+    if status == "PENDING" and aware(invitation.expires_at) <= now():
+        status = "EXPIRED"
+    return InvitationView(
+        id=invitation.id,
+        email=invitation.email,
+        role=invitation.role,
+        status=status,
+        expires_at=invitation.expires_at,
+    )
 
 
 class Principal(BaseModel):
@@ -151,6 +194,8 @@ def create_app(
     def ready(db: Db) -> dict[str, str]:
         # Check the migrated schema, not merely whether a database socket opens.
         db.execute(text("SELECT digest FROM login_sessions LIMIT 1"))
+        db.execute(text("SELECT scope FROM bootstrap_states LIMIT 1"))
+        db.execute(text("SELECT token_digest FROM staff_invitations LIMIT 1"))
         return {"status": "ready", "identity_provider": "configured_not_live_probed"}
 
     @app.get("/api/auth/v1/csrf")
@@ -287,6 +332,70 @@ def create_app(
         if not set(account.roles) & {"payment_reviewer", "super_admin"}:
             raise ServiceError(403, "permission_denied", "Staff permission required")
         return {"status": "allowed"}
+
+    @app.post("/api/auth/v1/staff/invitations", status_code=201, dependencies=[Depends(csrf)])
+    def invite_staff(
+        body: InvitationInput, response: Response, principal: Current, db: Db
+    ) -> InvitationCreated:
+        actor, _, verified = principal
+        invitation, token = onboarding.create_invitation(
+            db, actor.id, verified, config, body.email, body.role, body.expires_in_hours
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return InvitationCreated(
+            **invitation_view(invitation).model_dump(),
+            invitation_token=token,
+            acceptance_url=config.allowed_origins[0] + "/staff/accept-invitation#token=" + token,
+        )
+
+    @app.get("/api/auth/v1/staff/invitations")
+    def invitations(
+        response: Response,
+        principal: Current,
+        db: Db,
+        limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> list[InvitationView]:
+        actor, _, verified = principal
+        onboarding.administrator(db, actor.id, verified, config)
+        rows = db.scalars(
+            select(StaffInvitation)
+            .where(
+                StaffInvitation.project_id == config.project_id,
+                StaffInvitation.tenant_id == config.tenant_id,
+            )
+            .order_by(StaffInvitation.created_at.desc(), StaffInvitation.id)
+            .offset(offset)
+            .limit(limit)
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return [invitation_view(row) for row in rows]
+
+    @app.post("/api/auth/v1/staff/invitations/accept", dependencies=[Depends(csrf)])
+    def accept_staff(
+        body: InvitationAcceptance,
+        response: Response,
+        principal: Current,
+        db: Db,
+        provider: Provider,
+    ) -> dict[str, str]:
+        account, _, _ = principal
+        verified = provider.verify_id_token(body.id_token.get_secret_value())
+        invitation = onboarding.accept_invitation(
+            db, account.id, verified, config, body.invitation_token.get_secret_value()
+        )
+        response.delete_cookie(SESSION_COOKIE, secure=True, httponly=True, samesite="lax", path="/")
+        response.headers["Cache-Control"] = "no-store"
+        return {"status": "accepted", "role": invitation.role, "next": "reauthenticate"}
+
+    @app.post("/api/auth/v1/staff/invitations/{invitation_id}/cancel", dependencies=[Depends(csrf)])
+    def cancel_staff(
+        invitation_id: str, response: Response, principal: Current, db: Db
+    ) -> InvitationView:
+        actor, _, verified = principal
+        invitation = onboarding.cancel_invitation(db, actor.id, verified, config, invitation_id)
+        response.headers["Cache-Control"] = "no-store"
+        return invitation_view(invitation)
 
     return app
 

@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,6 +28,7 @@ class FakeIdentity:
         self.failure: ServiceError | None = None
         self.revoked = False
         self.created = 0
+        self.session_prefix = uuid4().hex
 
     def verify_id_token(self, token: str) -> Identity:
         if self.failure:
@@ -37,7 +39,7 @@ class FakeIdentity:
 
     def create_session(self, token: str, seconds: int) -> str:
         self.created += 1
-        return "synthetic-session-" + str(self.created)
+        return "synthetic-session-" + self.session_prefix + "-" + str(self.created)
 
     def verify_session(self, cookie: str) -> Identity:
         if self.failure:
