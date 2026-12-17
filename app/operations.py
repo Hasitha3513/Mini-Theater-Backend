@@ -33,6 +33,9 @@ KINDS = {
 }
 
 
+PUBLIC_KINDS = {"content", "offers"}
+
+
 class Catalogue(Base):
     __tablename__ = "business_catalogues"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=identifier)
@@ -72,6 +75,34 @@ def install_operations(
     def admin(db: Session, actor: tuple[Account, LoginSession, Identity]) -> None:
         administrator(db, actor[0].id, actor[2], config)
 
+    @app.get("/api/business/v1/catalogues/{kind}/published")
+    def public_catalogue(
+        kind: Literal["content", "offers"],
+        db: Db,
+        limit: int = Query(20, ge=1, le=100),
+        offset: int = Query(0, ge=0),
+    ) -> list[dict[str, Any]]:
+        rows = db.scalars(
+            select(Catalogue)
+            .where(
+                Catalogue.project_id == config.project_id,
+                Catalogue.tenant_id == config.tenant_id,
+                Catalogue.kind == kind,
+                Catalogue.published["active"].as_boolean().is_(True),
+            )
+            .order_by(Catalogue.id)
+            .limit(limit)
+            .offset(offset)
+        )
+        return [
+            {
+                "id": row.id,
+                "name": row.published["name"],
+                "description": row.published["description"],
+            }
+            for row in rows
+        ]
+
     @app.get("/api/business/v1/admin/catalogues/{kind}")
     def catalogue(
         kind: str,
@@ -95,8 +126,8 @@ def install_operations(
             )
         rows = db.scalars(query.order_by(Catalogue.id).limit(limit).offset(offset))
         return {
-            "coverage": "REPRESENTATIVE",
-            "operational_engine_connected": False,
+            "coverage": "CONNECTED" if kind in PUBLIC_KINDS else "REPRESENTATIVE",
+            "operational_engine_connected": kind in PUBLIC_KINDS,
             "records": [{"id": r.id, "draft": r.data, "published": r.published} for r in rows],
         }
 
@@ -162,7 +193,11 @@ def install_operations(
         row.published = dict(row.data)
         b.event(db, identifier(), actor[0].id, "catalogue_published", data={"id": row.id})
         db.commit()
-        return {"id": row.id, "published": row.published, "operational_engine_connected": False}
+        return {
+            "id": row.id,
+            "published": row.published,
+            "operational_engine_connected": kind in PUBLIC_KINDS,
+        }
 
     @app.post("/api/business/v1/admin/journal", dependencies=[Depends(csrf)])
     def journal(body: Journal, db: Db, actor: Current) -> dict[str, Any]:

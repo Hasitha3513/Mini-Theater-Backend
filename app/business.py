@@ -12,11 +12,13 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, String, UniqueConstraint, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.documents import Upload
 from app.errors import ServiceError
 from app.models import Account, Base, identifier, now
+from app.refund_confirmation import RefundConfirmationReader
 
 STATES = [
     "NOT VERIFIED",
@@ -621,7 +623,15 @@ def refund_request(db: Session, row: Booking, amount: int, reason: str) -> Refun
 
 
 def refund_action(
-    db: Session, refund: Refund, row: Booking, actor: Account, action: str, amount: int, reason: str
+    db: Session,
+    refund: Refund,
+    row: Booking,
+    actor: Account,
+    action: str,
+    amount: int,
+    reason: str,
+    *,
+    confirmation_reader: RefundConfirmationReader | None = None,
 ) -> Refund:
     if action == "complete" and refund.status == "COMPLETED":
         return refund
@@ -638,23 +648,67 @@ def refund_action(
     if action == "approve":
         if refund.status not in {"REQUESTED", "UNDER_REVIEW", "ADDITIONAL_INFORMATION_REQUIRED"}:
             fail("refund_state", "Request is already decided")
-        completed = sum(
+        committed = sum(
             r.approved_minor
             for r in db.scalars(
-                select(Refund).where(Refund.booking_id == row.id, Refund.status == "COMPLETED")
+                select(Refund).where(
+                    Refund.booking_id == row.id,
+                    Refund.status.in_(
+                        ["COMPLETED", "APPROVED", "PARTIALLY_APPROVED", "PROCESSING"]
+                    ),
+                    Refund.id != refund.id,
+                )
             )
         )
         cfg = Policy.model_validate(refund.policy)
         cap = row.invoice["paid_minor"] * cfg.max_refund_percent // 100
         if amount < refund.requested_minor and not cfg.partial_refunds:
             fail("refund_policy", "Partial approval is not allowed by the request policy")
-        if amount <= 0 or amount > min(refund.requested_minor, cap - completed):
+        if amount <= 0 or amount > min(refund.requested_minor, cap - committed):
             fail("refund_amount", "Approved amount exceeds eligible remaining payment", 422)
         refund.approved_minor = amount
         refund.status = "APPROVED" if amount == refund.requested_minor else "PARTIALLY_APPROVED"
     else:
         if action not in transitions or refund.status not in transitions[action][1]:
             fail("refund_state", "This action is not available")
+        if action == "complete":
+            if confirmation_reader is None:
+                fail("refund_unconfigured", "Refund settlement verification is not configured", 503)
+            if row.invoice.get("sample") is not False:
+                fail("refund_ineligible", "Verified completion requires a non-sample paid invoice")
+            assert confirmation_reader is not None
+            try:
+                receipt = confirmation_reader.confirmed(refund.id)
+            except Exception:
+                fail("refund_unavailable", "Refund settlement verification is unavailable", 503)
+            if (
+                receipt is None
+                or not receipt.settlement_id.strip()
+                or receipt.refund_id != refund.id
+                or receipt.invoice_number != row.invoice.get("number")
+                or receipt.amount_minor != refund.approved_minor
+                or receipt.currency != "LKR"
+                or refund.approved_minor <= 0
+            ):
+                fail("refund_unverified", "No matching confirmed settlement")
+            assert receipt is not None
+            receipt_key = (
+                "refund-settlement:" + hashlib.sha256(receipt.settlement_id.encode()).hexdigest()
+            )
+            db.add(
+                Event(
+                    id=receipt_key,
+                    account_id=row.owner_id,
+                    booking_id=row.id,
+                    kind="refund_settlement_confirmed",
+                    data={"refund_id": refund.id},
+                )
+            )
+            try:
+                db.flush()
+            except IntegrityError:
+                db.rollback()
+                fail("refund_settlement_used", "This settlement has already been recorded")
         refund.status = transitions[action][0]
     refund.history = refund.history + [
         {"status": refund.status, "at": now().isoformat(), "actor": actor.id, "reason": reason}
@@ -709,7 +763,7 @@ def refund_action(
             row.owner_id,
             "notification",
             row.id,
-            data={"message": "Simulated refund completed; referral rewards need review"},
+            data={"message": "Verified refund recorded"},
         )
     db.commit()
     return refund

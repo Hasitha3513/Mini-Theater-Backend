@@ -23,6 +23,7 @@ from app.errors import ServiceError
 from app.identity import Identity, IdentityProvider
 from app.models import Account, AuditEvent, LoginSession, StaffInvitation, now
 from app.operations import install_operations
+from app.refund_confirmation import RefundConfirmationReader
 from app.security import CSRF_COOKIE, SESSION_COOKIE, check_csrf, digest, issue_csrf
 
 
@@ -90,6 +91,7 @@ def create_app(
     sessions: sessionmaker[Session] | None = None,
     storage: DocumentStorage | None = None,
     scanner: Scanner | None = None,
+    refund_confirmation: RefundConfirmationReader | None = None,
 ) -> FastAPI:
     config = settings or Settings()
     app = FastAPI(title="Theater New authentication", version="0.1.0")
@@ -406,7 +408,7 @@ def create_app(
         return invitation_view(invitation)
 
     install_documents(app, config, database, current, csrf, storage, scanner)
-    install_business(app, config, database, current, csrf)
+    install_business(app, config, database, current, csrf, refund_confirmation)
     install_benefits(app, config, database, current, csrf)
     install_operations(app, config, database, current, csrf)
     return app

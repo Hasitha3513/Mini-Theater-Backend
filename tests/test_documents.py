@@ -47,6 +47,14 @@ class Scan:
         return self.verdict
 
 
+class ConfirmationFixture:
+    def __init__(self):
+        self.receipts = {}
+
+    def confirmed(self, refund_id):
+        return self.receipts.get(refund_id)
+
+
 @pytest.fixture
 def documents():
     engine = create_engine(
@@ -62,9 +70,10 @@ def documents():
         csrf_secret=SecretStr("x" * 48),
         allowed_origins=["https://testserver"],
     )
-    with TestClient(
-        create_app(cfg, provider, factory, storage, scan), base_url="https://testserver"
-    ) as client:
+    confirmations = ConfirmationFixture()
+    app = create_app(cfg, provider, factory, storage, scan, refund_confirmation=confirmations)
+    app.state.confirmations = confirmations
+    with TestClient(app, base_url="https://testserver") as client:
         yield client, factory, provider, storage, scan
     engine.dispose()
 

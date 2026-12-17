@@ -15,6 +15,7 @@ from app.documents import Upload
 from app.identity import Identity
 from app.models import Account, LoginSession, identifier, now
 from app.onboarding import administrator
+from app.refund_confirmation import RefundConfirmationReader
 
 
 class IdentityInput(b.Strict):
@@ -69,6 +70,7 @@ def install_business(
     database: Callable[..., Iterator[Session]],
     current: Callable[..., object],
     csrf: Callable[..., None],
+    refund_confirmation: RefundConfirmationReader | None = None,
 ) -> None:
     Db = Annotated[Session, Depends(database)]
     Current = Annotated[tuple[Account, LoginSession, Identity], Depends(current)]
@@ -137,6 +139,7 @@ def install_business(
             "status": row.status,
             "requested_minor": row.requested_minor,
             "approved_minor": row.approved_minor,
+            "completion_available": refund_confirmation is not None,
             "reason": row.reason,
             "history": row.history,
             "policy": row.policy,
@@ -540,7 +543,14 @@ def install_business(
             b.fail("permission_denied", "Administrative refund action required", 403)
         return refund_view(
             b.refund_action(
-                db, record, row, principal[0], body.action, body.amount_minor, body.reason
+                db,
+                record,
+                row,
+                principal[0],
+                body.action,
+                body.amount_minor,
+                body.reason,
+                confirmation_reader=refund_confirmation,
             )
         )
 

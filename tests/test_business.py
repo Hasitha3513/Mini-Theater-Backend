@@ -7,6 +7,7 @@ from sqlalchemy import select
 from app import business as b
 from app.documents import Upload
 from app.models import Account, now
+from app.refund_confirmation import RefundConfirmation
 from tests.conftest import login
 from tests.test_auth import headers
 
@@ -237,6 +238,17 @@ def test_payment_reject_resubmit_approve_invoice_and_synchronization(documents):
     assert sum(e["kind"] == "income" for e in events["events"]) == 1
 
 
+def confirmed_refund(c, factory, refund_id, settlement_id):
+    with factory.begin() as db:
+        refund = db.get(b.Refund, refund_id)
+        booking = db.get(b.Booking, refund.booking_id)
+        booking.invoice = {**booking.invoice, "sample": False}
+        c.app.state.confirmations.receipts[refund_id] = RefundConfirmation(
+            settlement_id, refund_id, booking.invoice["number"], refund.approved_minor, "LKR"
+        )
+        return dict(booking.invoice)
+
+
 def test_refund_reservation_completion_partial_cumulative_reversal(documents):
     c, factory, _, room, _ = setup(documents)
     booking = approve_fixture(c, factory, room)
@@ -259,6 +271,10 @@ def test_refund_reservation_completion_partial_cumulative_reversal(documents):
             {"action": action, "amount_minor": amount, "reason": "Test review"},
         )
 
+    cancelled = refund(100000)
+    assert action(cancelled, "approve", 100000).json()["status"] == "APPROVED"
+    assert action(cancelled, "cancel").json()["status"] == "CANCELLED"
+    assert c.get("/api/business/v1/admin/dashboard").json()["refund_minor"] == 0
     first = refund(100000)
     assert (
         post(c, f"/bookings/{key}/refunds", {"amount_minor": 1, "reason": "Duplicate"}).status_code
@@ -273,11 +289,22 @@ def test_refund_reservation_completion_partial_cumulative_reversal(documents):
     assert c.get(refunds_path, params={**params, "status": "UNKNOWN"}).status_code == 422
     assert action(first, "approve", 100000).json()["status"] == "APPROVED"
     assert c.get("/api/business/v1/admin/dashboard").json()["refund_minor"] == 0
+    assert action(first, "complete").json()["code"] == "refund_ineligible"
+    settled = confirmed_refund(c, factory, first, "provider-confirmation-a")
+    receipt = c.app.state.confirmations.receipts.pop(first)
+    assert action(first, "complete").json()["code"] == "refund_unverified"
+    c.app.state.confirmations.receipts[first] = replace(receipt, amount_minor=1)
+    assert action(first, "complete").json()["code"] == "refund_unverified"
+    c.app.state.confirmations.receipts[first] = receipt
+    assert c.get("/api/business/v1/admin/dashboard").json()["refund_minor"] == 0
     assert action(first, "complete").json()["status"] == "COMPLETED"
     assert action(first, "complete").status_code == 200
     assert c.get("/api/business/v1/events").json()["points_balance"] == 25
     second = refund(250000)
     assert action(second, "approve", 250000).status_code == 200
+    confirmed_refund(c, factory, second, "provider-confirmation-a")
+    assert action(second, "complete").json()["code"] == "refund_settlement_used"
+    confirmed_refund(c, factory, second, "provider-confirmation-b")
     assert action(second, "complete").status_code == 200
     assert c.get("/api/business/v1/events").json()["points_balance"] == 0
     assert c.get("/api/business/v1/admin/dashboard").json()["net_minor"] == 0
@@ -287,7 +314,10 @@ def test_refund_reservation_completion_partial_cumulative_reversal(documents):
         ).status_code
         == 422
     )
-    assert c.get("/api/business/v1/bookings").json()[0]["invoice"] == original
+    assert c.get("/api/business/v1/bookings").json()[0]["invoice"] == {
+        **original,
+        "sample": settled["sample"],
+    }
 
 
 def test_pending_review_lock_and_cancellation_preserve_financial_records(documents):
@@ -349,7 +379,13 @@ def test_rewards_balance_duplicate_redemption_and_refund_obligation(documents):
         {"action": "approve", "amount_minor": 350000, "reason": "Approve"},
     )
     assert c.get("/api/business/v1/events").json()["points_balance"] == 15
-    post(c, f"/refunds/{refund['id']}/actions", {"action": "complete", "reason": "Complete"})
+    confirmed_refund(c, factory, refund["id"], "fixture-reward-refund")
+    assert (
+        post(
+            c, f"/refunds/{refund['id']}/actions", {"action": "complete", "reason": "Complete"}
+        ).status_code
+        == 200
+    )
     points = c.get("/api/business/v1/events").json()
     assert points["points_balance"] == -20 and points["points_obligation"] == 20
     assert post(c, f"/rewards/{key}/redeem", {"idempotency_key": uuid4().hex}).status_code == 409
@@ -395,10 +431,15 @@ def test_catalogue_publication_and_append_only_journal(documents):
         {"name": "Synthetic offer", "description": "Representative", "active": True},
     ).json()
     assert row["published"] == {}
+    public_path = "/api/business/v1/catalogues/offers/published"
+    assert c.get(public_path).json() == []
     key = row["id"]
     result = post(c, f"/admin/catalogues/offers/{key}/publish", {}).json()
     assert result["published"]["name"] == "Synthetic offer"
-    assert result["operational_engine_connected"] is False
+    assert result["operational_engine_connected"] is True
+    assert c.get(public_path).json() == [
+        {"id": key, "name": "Synthetic offer", "description": "Representative"}
+    ]
     post(c, f"/admin/catalogues/offers/{key}", {"name": "Edited draft", "description": "Draft"})
     assert (
         c.get("/api/business/v1/admin/catalogues/offers").json()["records"][0]["published"]["name"]
@@ -411,6 +452,19 @@ def test_catalogue_publication_and_append_only_journal(documents):
     assert c.get(catalogue_path, params={"q": "edited", "offset": 1}).json()["records"] == []
     assert c.get(catalogue_path, params={"q": "Synthetic offer"}).json()["records"] == []
     assert c.get(catalogue_path, params={"q": "%"}).json()["records"] == []
+    assert c.get(public_path).json()[0]["name"] == "Synthetic offer"
+    assert post(c, f"/admin/catalogues/offers/{key}/publish", {}).status_code == 200
+    assert c.get(public_path).json() == []
+    content = post(
+        c,
+        "/admin/catalogues/content",
+        {"name": "Venue update", "description": "Public hours", "active": True},
+    ).json()
+    assert post(c, f"/admin/catalogues/content/{content['id']}/publish", {}).status_code == 200
+    assert [
+        item["name"] for item in c.get("/api/business/v1/catalogues/content/published").json()
+    ] == ["Venue update"]
+    assert c.get("/api/business/v1/catalogues/discounts/published").status_code == 422
     body = {
         "kind": "expense",
         "amount_minor": 10000,
