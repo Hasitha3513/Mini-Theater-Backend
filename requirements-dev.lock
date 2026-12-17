@@ -1,0 +1,11 @@
+-r requirements.lock
+ast_serialize==0.13.1
+iniconfig==2.3.1
+librt==0.17.0
+mypy==2.5.0
+mypy_extensions==1.2.0
+pathspec==1.1.1
+pluggy==1.7.0
+Pygments==2.21.0
+pytest==9.2.0
+ruff==0.17.7
