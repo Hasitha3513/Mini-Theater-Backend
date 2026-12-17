@@ -79,21 +79,21 @@ def install_operations(
         actor: Current,
         limit: int = Query(20, ge=1, le=100),
         offset: int = Query(0, ge=0),
+        q: str = Query("", max_length=120),
     ) -> dict[str, Any]:
         admin(db, actor)
         if kind not in KINDS:
             b.fail("catalogue_missing", "Unknown representative catalogue", 404)
-        rows = db.scalars(
-            select(Catalogue)
-            .where(
-                Catalogue.project_id == config.project_id,
-                Catalogue.tenant_id == config.tenant_id,
-                Catalogue.kind == kind,
-            )
-            .order_by(Catalogue.id)
-            .limit(limit)
-            .offset(offset)
+        query = select(Catalogue).where(
+            Catalogue.project_id == config.project_id,
+            Catalogue.tenant_id == config.tenant_id,
+            Catalogue.kind == kind,
         )
+        if q.strip():
+            query = query.where(
+                Catalogue.data["name"].as_string().icontains(q.strip(), autoescape=True)
+            )
+        rows = db.scalars(query.order_by(Catalogue.id).limit(limit).offset(offset))
         return {
             "coverage": "REPRESENTATIVE",
             "operational_engine_connected": False,

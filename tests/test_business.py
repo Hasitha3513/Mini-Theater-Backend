@@ -264,6 +264,13 @@ def test_refund_reservation_completion_partial_cumulative_reversal(documents):
         post(c, f"/bookings/{key}/refunds", {"amount_minor": 1, "reason": "Duplicate"}).status_code
         == 409
     )
+    refunds_path = "/api/business/v1/refunds"
+    params = {"admin_view": True, "status": "REQUESTED", "booking_reference": "TN-" + key}
+    assert [item["id"] for item in c.get(refunds_path, params=params).json()] == [first]
+    assert c.get(refunds_path, params={**params, "offset": 1}).json() == []
+    assert c.get(refunds_path, params={**params, "status": "COMPLETED"}).json() == []
+    assert c.get(refunds_path, params={**params, "booking_reference": "missing"}).json() == []
+    assert c.get(refunds_path, params={**params, "status": "UNKNOWN"}).status_code == 422
     assert action(first, "approve", 100000).json()["status"] == "APPROVED"
     assert c.get("/api/business/v1/admin/dashboard").json()["refund_minor"] == 0
     assert action(first, "complete").json()["status"] == "COMPLETED"
@@ -397,6 +404,13 @@ def test_catalogue_publication_and_append_only_journal(documents):
         c.get("/api/business/v1/admin/catalogues/offers").json()["records"][0]["published"]["name"]
         == "Synthetic offer"
     )
+    catalogue_path = "/api/business/v1/admin/catalogues/offers"
+    assert [
+        item["id"] for item in c.get(catalogue_path, params={"q": "edited"}).json()["records"]
+    ] == [key]
+    assert c.get(catalogue_path, params={"q": "edited", "offset": 1}).json()["records"] == []
+    assert c.get(catalogue_path, params={"q": "Synthetic offer"}).json()["records"] == []
+    assert c.get(catalogue_path, params={"q": "%"}).json()["records"] == []
     body = {
         "kind": "expense",
         "amount_minor": 10000,

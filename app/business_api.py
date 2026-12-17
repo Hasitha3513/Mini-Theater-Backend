@@ -497,6 +497,8 @@ def install_business(
         admin_view: bool = False,
         limit: int = Query(20, ge=1, le=100),
         offset: int = Query(0, ge=0),
+        status: str = Query("", max_length=40),
+        booking_reference: str = Query("", max_length=39),
     ) -> list[dict[str, Any]]:
         query = (
             select(b.Refund)
@@ -508,6 +510,14 @@ def install_business(
             reviewer(principal)
         else:
             query = query.where(b.Refund.owner_id == principal[0].id)
+        if status:
+            if status not in b.ACTIVE_REFUNDS | {"REJECTED", "COMPLETED", "CANCELLED"}:
+                b.fail("invalid_request", "Choose a known refund status", 422)
+            query = query.where(b.Refund.status == status)
+        if booking_reference.strip():
+            reference = booking_reference.strip()
+            booking_id = reference[3:] if reference.upper().startswith("TN-") else reference
+            query = query.where(b.Refund.booking_id == booking_id)
         return [
             refund_view(r)
             for r in db.scalars(
