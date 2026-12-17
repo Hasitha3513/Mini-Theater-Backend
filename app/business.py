@@ -178,6 +178,7 @@ class RoomInput(Strict):
     opening: list[Opening] = Field(min_length=1, max_length=28)
     closed_dates: list[date] = Field(default_factory=list, max_length=366)
     extras: list[Extra] = Field(default_factory=list, max_length=30)
+    category_id: str | None = Field(default=None, max_length=36)
     discounts: list[Discount] = Field(default_factory=list, max_length=30)
     fee_percent: int = Field(default=0, ge=0, le=100)
     fee_minor: int = Field(default=0, ge=0, le=100000000, strict=True)
@@ -373,7 +374,12 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
         for r in data.discounts
         if r.starts_at <= start < r.ends_at and (not r.code or r.code == body.discount_code)
     ]
-    if body.discount_code and not any(r.code == body.discount_code for r in discounts):
+    catalogue_rules = eligible_offers(db, room, start, actor, body.discount_code)
+    if (
+        body.discount_code
+        and not any(r.code == body.discount_code for r in discounts)
+        and not any(row.kind == "promo-codes" for row, _ in catalogue_rules)
+    ):
         fail("discount_invalid", "Discount code is not eligible", 422)
     candidates: list[tuple[int, int, str, int, str | None]] = [
         (-r.priority, 0, r.id, money(Decimal(base) * r.percent / 100), None) for r in discounts
@@ -388,7 +394,7 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
             else min(base, rule.fixed_minor or 0),
             offer.published["name"],
         )
-        for offer, rule in eligible_offers(db, room, start, actor)
+        for offer, rule in catalogue_rules
     )
     chosen = min(candidates, key=lambda item: item[:3]) if candidates else None
     discount = chosen[3] if chosen else 0
@@ -421,7 +427,10 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
         "simulated_financial_processing": True,
     }
     if chosen and chosen[4] is not None:
-        accepted["applied_offer"] = {"id": chosen[2], "name": chosen[4]}
+        applied_offer = {"id": chosen[2], "name": chosen[4]}
+        if any(row.id == chosen[2] and row.kind == "promo-codes" for row, _ in catalogue_rules):
+            applied_offer["kind"] = "promo_code"
+        accepted["applied_offer"] = applied_offer
     accepted["fingerprint"] = hashlib.sha256(
         json.dumps(accepted, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()

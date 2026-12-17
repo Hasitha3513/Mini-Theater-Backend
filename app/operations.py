@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Query
 from pydantic import AwareDatetime, Field, model_validator
-from sqlalchemy import JSON, String, func, select
+from sqlalchemy import JSON, Select, String, func, or_, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app import business as b
@@ -22,6 +22,7 @@ from app.onboarding import administrator
 
 KINDS = {
     "room-categories",
+    "promo-codes",
     "services",
     "advertisements",
     "offers",
@@ -37,6 +38,7 @@ KINDS = {
 
 
 PUBLIC_KINDS = {"content", "offers"}
+CONNECTED_KINDS = PUBLIC_KINDS | {"room-categories", "promo-codes"}
 
 
 class Catalogue(Base):
@@ -155,13 +157,15 @@ def offer_windows_overlap(left: OfferPricing, right: OfferPricing) -> bool:
     return False
 
 
-def active_offer_records(db: Session, project_id: str, tenant_id: str) -> list[Catalogue]:
+def active_offer_records(
+    db: Session, project_id: str, tenant_id: str, kind: str = "offers"
+) -> list[Catalogue]:
     return list(
         db.scalars(
             select(Catalogue).where(
                 Catalogue.project_id == project_id,
                 Catalogue.tenant_id == tenant_id,
-                Catalogue.kind == "offers",
+                Catalogue.kind == kind,
                 Catalogue.published["active"].as_boolean().is_(True),
                 Catalogue.published["pricing"].as_string().is_not(None),
             )
@@ -170,13 +174,20 @@ def active_offer_records(db: Session, project_id: str, tenant_id: str) -> list[C
 
 
 def eligible_offers(
-    db: Session, room: b.Room, start: datetime, actor: Account
+    db: Session, room: b.Room, start: datetime, actor: Account, code: str = ""
 ) -> list[tuple[Catalogue, OfferPricing]]:
     result = []
     tier: OfferTier | None = None
     local = start.astimezone(VENUE)
     day = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    for row in active_offer_records(db, room.project_id, room.tenant_id):
+    records = active_offer_records(db, room.project_id, room.tenant_id)
+    if code.strip():
+        records.extend(
+            row
+            for row in active_offer_records(db, room.project_id, room.tenant_id, "promo-codes")
+            if row.published.get("code") == code.strip().upper()
+        )
+    for row in records:
         rule = OfferPricing.model_validate(row.published["pricing"])
         if rule.room_id not in (None, room.id) or not rule.starts_at <= start < rule.ends_at:
             continue
@@ -199,8 +210,14 @@ class CatalogueInput(b.Strict):
     description: str = Field(min_length=1, max_length=2000)
     active: bool = False
     pricing: OfferPricing | None = None
+    code: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,29}$")
     image_asset: str | None = Field(default=None, pattern=r"^/images/room-[1-6]\.webp$")
     # Structured plain text only. No arbitrary executable HTML/JS or external CTA.
+
+
+class CategoryAssignment(b.Strict):
+    category_id: str | None = Field(min_length=1, max_length=36)
+    expected_category_id: str | None = Field(min_length=1, max_length=36)
 
 
 class Journal(b.Strict):
@@ -230,12 +247,20 @@ def install_operations(
     ) -> dict[str, Any]:
         if body.image_asset is not None and kind != "offers":
             b.fail("offer_image_scope", "Only offers can use the catalogue image field", 422)
+        if kind == "promo-codes":
+            if body.code is None or body.pricing is None:
+                b.fail("promo_required", "A code and pricing rule are required", 422)
+        elif body.code is not None:
+            b.fail("promo_scope", "Codes belong in the promo-code catalogue", 422)
         if body.pricing is not None:
-            if kind != "offers":
-                b.fail("offer_pricing_scope", "Only offers can have pricing", 422)
+            if kind not in {"offers", "promo-codes"}:
+                b.fail("offer_pricing_scope", "Only offers and promo codes can have pricing", 422)
             if body.pricing.room_id:
                 b.room_for(db, body.pricing.room_id, owner, lock=False)
-        return body.model_dump(mode="json", exclude_none=True)
+        result = body.model_dump(mode="json", exclude_none=True)
+        if body.code:
+            result["code"] = body.code.upper()
+        return result
 
     def lock_offer_publication(db: Session) -> None:
         lock_offer_usage(db, config.project_id, config.tenant_id)
@@ -263,6 +288,75 @@ def install_operations(
                 and offer_windows_overlap(rule, previous)
             ):
                 b.fail("offer_overlap", "An offer with this scope and priority already overlaps")
+
+    def category_rooms_query() -> Select[b.Room]:
+        return select(b.Room).where(
+            b.Room.project_id == config.project_id, b.Room.tenant_id == config.tenant_id
+        )
+
+    def assigned_category_rooms(category_id: str) -> Select[b.Room]:
+        return category_rooms_query().where(b.Room.data["category_id"].as_string() == category_id)
+
+    @app.get("/api/business/v1/admin/room-category-assignments")
+    def category_assignments(
+        db: Db,
+        actor: Current,
+        category_id: str | None = Query(None, max_length=36),
+        q: str = Query("", max_length=120),
+        limit: int = Query(20, ge=1, le=100),
+        offset: int = Query(0, ge=0),
+    ) -> list[dict[str, Any]]:
+        admin(db, actor)
+        query = assigned_category_rooms(category_id) if category_id else category_rooms_query()
+        if q.strip():
+            query = query.where(
+                b.Room.data["name"].as_string().icontains(q.strip(), autoescape=True)
+            )
+        return [
+            {"id": room.id, "name": room.data["name"], "category_id": room.data.get("category_id")}
+            for room in db.scalars(
+                query.order_by(b.Room.data["name"].as_string(), b.Room.id)
+                .limit(limit)
+                .offset(offset)
+            )
+        ]
+
+    @app.post(
+        "/api/business/v1/admin/room-category-assignments/{room_id}", dependencies=[Depends(csrf)]
+    )
+    def assign_category(
+        room_id: str, body: CategoryAssignment, db: Db, actor: Current
+    ) -> dict[str, Any]:
+        admin(db, actor)
+        lock_offer_usage(db, config.project_id, config.tenant_id)
+        room = b.room_for(db, room_id, actor[0])
+        previous = room.data.get("category_id")
+        if previous == body.category_id:
+            return {"id": room.id, "category_id": previous}
+        if previous != body.expected_category_id:
+            b.fail("category_changed", "The room category changed. Refresh and try again")
+        if body.category_id:
+            category = db.scalar(
+                select(Catalogue).where(
+                    Catalogue.id == body.category_id,
+                    Catalogue.kind == "room-categories",
+                    Catalogue.project_id == config.project_id,
+                    Catalogue.tenant_id == config.tenant_id,
+                    Catalogue.published["active"].as_boolean().is_(True),
+                )
+            )
+            if category is None:
+                b.fail("category_missing", "Choose an active published room category", 404)
+        room.data = {**room.data, "category_id": body.category_id}
+        b.event(
+            db,
+            identifier(),
+            actor[0].id,
+            "room_category_assigned",
+            data={"room_id": room.id, "from": previous, "to": body.category_id},
+        )
+        db.commit()
+        return {"id": room.id, "category_id": body.category_id}
 
     @app.get("/api/business/v1/catalogues/{kind}/published")
     def public_catalogue(
@@ -315,14 +409,42 @@ def install_operations(
             Catalogue.kind == kind,
         )
         if q.strip():
-            query = query.where(
-                Catalogue.data["name"].as_string().icontains(q.strip(), autoescape=True)
-            )
-        rows = db.scalars(query.order_by(Catalogue.id).limit(limit).offset(offset))
+            term = q.strip()
+            name_match = Catalogue.data["name"].as_string().icontains(term, autoescape=True)
+            if kind == "promo-codes":
+                query = query.where(
+                    or_(
+                        name_match,
+                        Catalogue.data["code"].as_string().icontains(term, autoescape=True),
+                        Catalogue.published["code"].as_string().icontains(term, autoescape=True),
+                    )
+                )
+            else:
+                query = query.where(name_match)
+        rows = list(db.scalars(query.order_by(Catalogue.id).limit(limit).offset(offset)))
         return {
-            "coverage": "CONNECTED" if kind in PUBLIC_KINDS else "REPRESENTATIVE",
-            "operational_engine_connected": kind in PUBLIC_KINDS,
-            "records": [{"id": r.id, "draft": r.data, "published": r.published} for r in rows],
+            "coverage": "CONNECTED" if kind in CONNECTED_KINDS else "REPRESENTATIVE",
+            "operational_engine_connected": kind in CONNECTED_KINDS,
+            "records": [
+                {
+                    "id": row.id,
+                    "draft": row.data,
+                    "published": row.published,
+                    **({"usage_count": offer_uses(db, row)} if kind == "promo-codes" else {}),
+                    **(
+                        {
+                            "room_count": db.scalar(
+                                select(func.count()).select_from(
+                                    assigned_category_rooms(row.id).subquery()
+                                )
+                            )
+                        }
+                        if kind == "room-categories"
+                        else {}
+                    ),
+                }
+                for row in rows
+            ],
         }
 
     @app.post("/api/business/v1/admin/catalogues/{kind}", dependencies=[Depends(csrf)])
@@ -371,8 +493,10 @@ def install_operations(
     )
     def publish(kind: str, record_id: str, db: Db, actor: Current) -> dict[str, Any]:
         admin(db, actor)
-        if kind == "offers":
+        if kind in {"offers", "promo-codes"}:
             lock_offer_publication(db)
+        elif kind == "room-categories":
+            lock_offer_usage(db, config.project_id, config.tenant_id)
         row = db.scalar(
             select(Catalogue)
             .where(
@@ -388,13 +512,32 @@ def install_operations(
         assert row is not None
         if kind == "offers":
             validate_offer_publication(db, row)
+        if kind == "room-categories" and not row.data.get("active"):
+            if db.scalar(assigned_category_rooms(row.id).limit(1)) is not None:
+                b.fail("category_in_use", "Unassign rooms before deactivating their category")
+        if kind == "promo-codes" and row.data.get("active"):
+            code = row.data["code"]
+            duplicate = db.scalar(
+                select(Catalogue.id)
+                .where(
+                    Catalogue.project_id == row.project_id,
+                    Catalogue.tenant_id == row.tenant_id,
+                    Catalogue.kind == kind,
+                    Catalogue.id != row.id,
+                    Catalogue.published["active"].as_boolean().is_(True),
+                    Catalogue.published["code"].as_string() == code,
+                )
+                .limit(1)
+            )
+            if duplicate:
+                b.fail("promo_code_conflict", "This promo code is already active")
         row.published = dict(row.data)
         b.event(db, identifier(), actor[0].id, "catalogue_published", data={"id": row.id})
         db.commit()
         return {
             "id": row.id,
             "published": row.published,
-            "operational_engine_connected": kind in PUBLIC_KINDS,
+            "operational_engine_connected": kind in CONNECTED_KINDS,
         }
 
     @app.post("/api/business/v1/admin/journal", dependencies=[Depends(csrf)])

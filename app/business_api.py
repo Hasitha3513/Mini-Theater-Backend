@@ -62,6 +62,11 @@ class RefundAction(Reason):
     amount_minor: int = Field(default=0, ge=0, le=1000000000, strict=True)
 
 
+class StaffQuote(b.Strict):
+    selection: b.BookingInput
+    customer_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+
 class BookingAction(Reason):
     action: Literal["cancel", "complete"]
 
@@ -296,6 +301,10 @@ def install_business(
     @app.post("/api/business/v1/admin/rooms", dependencies=[Depends(csrf)], status_code=201)
     def create_room(body: b.RoomInput, db: Db, principal: Current) -> dict[str, Any]:
         admin(db, principal)
+        if body.category_id is not None:
+            b.fail(
+                "category_assignment_required", "Assign the category after creating the room", 422
+            )
         row = b.Room(
             project_id=config.project_id,
             tenant_id=config.tenant_id,
@@ -312,7 +321,10 @@ def install_business(
         admin(db, principal)
         row = b.room_for(db, room_id, principal[0])
         # Existing reservations retain buffered intervals/quotes. New config is prospective.
-        row.data = body.model_dump(mode="json")
+        current_category = row.data.get("category_id")
+        if "category_id" in body.model_fields_set and body.category_id != current_category:
+            b.fail("category_assignment_required", "Use the category assignment workflow", 422)
+        row.data = {**body.model_dump(mode="json"), "category_id": current_category}
         b.event(db, identifier(), principal[0].id, "room_updated", data={"room_id": row.id})
         db.commit()
         return {"id": row.id, **row.data}
@@ -373,6 +385,32 @@ def install_business(
         return {
             "available": slot_available(db, room, body),
             "quote": public_quote(accepted),
+            "server_now": now(),
+        }
+
+    @app.post("/api/business/v1/admin/quote-preview", dependencies=[Depends(csrf)])
+    def staff_quote_preview(body: StaffQuote, db: Db, principal: Current) -> dict[str, Any]:
+        admin(db, principal)
+        actor = principal[0]
+        room = b.room_for(db, body.selection.room_id, actor, lock=False)
+        if body.customer_id:
+            customer = db.scalar(
+                select(Account).where(
+                    Account.id == body.customer_id,
+                    Account.project_id == actor.project_id,
+                    Account.tenant_id == actor.tenant_id,
+                    Account.active.is_(True),
+                )
+            )
+            if customer is None or "customer" not in customer.roles:
+                b.fail("customer_missing", "Eligible customer account not found", 404)
+            assert customer is not None
+            actor = customer
+        result = public_quote(b.quote(db, room, body.selection, actor))
+        result.pop("fingerprint", None)
+        return {
+            "available": slot_available(db, room, body.selection),
+            "quote": result,
             "server_now": now(),
         }
 

@@ -683,3 +683,114 @@ def test_offer_tier_recurring_fixed_slot_and_consumption(documents):
     assert post(c, "/bookings", accepted).json()["id"] == first.json()["id"]
     assert post(c, "/availability/offer-slots", next_week).json() == []
     assert "applied_offer" not in post(c, "/availability", next_week).json()["quote"]
+
+
+def test_room_category_assignment_guards_and_counts(documents):
+    c, factory, _, room, _ = setup(documents)
+    catalogue_path = "/admin/catalogues/room-categories"
+    draft = {"name": "Premium cinema", "description": "Synthetic category", "active": True}
+    category_id = post(c, catalogue_path, draft).json()["id"]
+    assignment = f"/admin/room-category-assignments/{room['id']}"
+    link = {"category_id": category_id, "expected_category_id": None}
+    assert post(c, assignment, link).status_code == 404
+    with factory.begin() as db:
+        from app.operations import Catalogue
+
+        other = Catalogue(
+            project_id="outside-project",
+            tenant_id="",
+            kind="room-categories",
+            data=draft,
+            published=draft,
+        )
+        db.add(other)
+        db.flush()
+        other_id = other.id
+    assert post(c, assignment, {**link, "category_id": other_id}).status_code == 404
+    publish = f"{catalogue_path}/{category_id}/publish"
+    assert post(c, publish, {}).status_code == 200
+    assert post(c, assignment, link).json()["category_id"] == category_id
+    assert post(c, assignment, link).status_code == 200
+    assert post(c, assignment, {**link, "category_id": None}).json()["code"] == "category_changed"
+    result = c.get("/api/business/v1" + catalogue_path, params={"q": "premium"}).json()["records"]
+    assert result[0]["room_count"] == 1
+    assigned = c.get(
+        "/api/business/v1/admin/room-category-assignments",
+        params={"category_id": category_id, "q": "cinema"},
+    )
+    assert [item["id"] for item in assigned.json()] == [room["id"]]
+    assert post(c, f"{catalogue_path}/{category_id}", {**draft, "active": False}).status_code == 200
+    assert post(c, publish, {}).json()["code"] == "category_in_use"
+    assert (
+        post(c, assignment, {"expected_category_id": category_id, "category_id": None}).status_code
+        == 200
+    )
+    assert post(c, publish, {}).status_code == 200
+
+
+def test_staff_quote_and_promo_code_lifecycle(documents):
+    c, factory, _, room, _ = setup(documents)
+    verify(c)
+    selection = request(room, discount_code="preview-10")
+    start = datetime.fromisoformat(selection["start_at"])
+    with factory.begin() as db:
+        owner = db.scalar(select(Account))
+        owner_id = owner.id
+    pricing = {
+        "percent": 10,
+        "priority": 25,
+        "max_uses": 1,
+        "room_id": room["id"],
+        "starts_at": start.isoformat(),
+        "ends_at": (start + timedelta(days=1)).isoformat(),
+    }
+    body = {
+        "name": "Preview coupon",
+        "description": "Synthetic coupon",
+        "active": True,
+        "code": "Preview-10",
+        "pricing": pricing,
+    }
+    catalogue = "/admin/catalogues/promo-codes"
+    coupon = post(c, catalogue, body).json()
+    assert coupon["draft"]["code"] == "PREVIEW-10"
+    found = c.get("/api/business/v1" + catalogue, params={"q": "preview-10"}).json()["records"]
+    assert [record["id"] for record in found] == [coupon["id"]]
+
+    assert post(c, "/availability", selection).json()["code"] == "discount_invalid"
+    publish = f"{catalogue}/{coupon['id']}/publish"
+    assert post(c, publish, {}).status_code == 200
+    duplicate = post(c, catalogue, {**body, "code": "PREVIEW-10"}).json()
+    assert (
+        post(c, f"{catalogue}/{duplicate['id']}/publish", {}).json()["code"]
+        == "promo_code_conflict"
+    )
+    preview_path = "/admin/quote-preview"
+    preview = post(c, preview_path, {"selection": selection, "customer_id": owner_id}).json()
+    assert preview["available"] is True
+    assert preview["quote"]["applied_offer"]["kind"] == "promo_code"
+    assert "fingerprint" not in preview["quote"]
+    assert (
+        post(c, preview_path, {"selection": selection, "customer_id": "not-in-tenant"}).status_code
+        == 404
+    )
+    canonical = post(c, "/availability", selection).json()["quote"]
+    assert preview["quote"]["lines"] == canonical["lines"]
+    with factory() as db:
+        assert db.scalar(select(b.Booking)) is None
+    assert (
+        post(
+            c, "/bookings", {**selection, "quote_fingerprint": canonical["fingerprint"]}
+        ).status_code
+        == 201
+    )
+    assert post(c, preview_path, {"selection": selection}).json()["code"] == "discount_invalid"
+    records = c.get("/api/business/v1" + catalogue).json()["records"]
+    assert next(item for item in records if item["id"] == coupon["id"])["usage_count"] == 1
+    assert post(c, f"{catalogue}/{coupon['id']}", {**body, "active": False}).status_code == 200
+    assert post(c, publish, {}).status_code == 200
+    assert post(c, f"{catalogue}/{duplicate['id']}/publish", {}).status_code == 200
+    with factory.begin() as db:
+        owner = db.get(Account, owner_id)
+        owner.roles = ["customer"]
+    assert post(c, preview_path, {"selection": selection}).status_code == 403
