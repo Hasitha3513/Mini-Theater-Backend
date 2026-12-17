@@ -289,7 +289,19 @@ def install_business(
     @app.get("/api/business/v1/rooms")
     def rooms(db: Db) -> list[dict[str, Any]]:
         return [
-            {"id": r.id, **{k: v for k, v in r.data.items() if k != "discounts"}}
+            {
+                "id": r.id,
+                **{
+                    k: v
+                    for k, v in r.data.items()
+                    if k not in {"discounts", "rate_bands", "conditional_fees"}
+                },
+                "optional_fees": [
+                    {"id": fee["id"], "name": fee["name"]}
+                    for fee in r.data.get("conditional_fees", [])
+                    if fee["active"] and not fee["mandatory"]
+                ],
+            }
             for r in db.scalars(
                 select(b.Room).where(
                     b.Room.project_id == config.project_id, b.Room.tenant_id == config.tenant_id
@@ -324,7 +336,11 @@ def install_business(
         current_category = row.data.get("category_id")
         if "category_id" in body.model_fields_set and body.category_id != current_category:
             b.fail("category_assignment_required", "Use the category assignment workflow", 422)
-        row.data = {**body.model_dump(mode="json"), "category_id": current_category}
+        updated = body.model_dump(mode="json")
+        for key in ("rate_bands", "conditional_fees", "holiday_dates", "duration_template_id"):
+            if key not in body.model_fields_set and key in row.data:
+                updated[key] = row.data[key]
+        row.data = {**updated, "category_id": current_category}
         b.event(db, identifier(), principal[0].id, "room_updated", data={"room_id": row.id})
         db.commit()
         return {"id": row.id, **row.data}

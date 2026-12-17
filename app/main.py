@@ -24,6 +24,7 @@ from app.identity import Identity, IdentityProvider
 from app.models import Account, AuditEvent, LoginSession, StaffInvitation, now
 from app.operations import install_operations
 from app.refund_confirmation import RefundConfirmationReader
+from app.room_commercial import install_room_commercial
 from app.security import CSRF_COOKIE, SESSION_COOKIE, check_csrf, digest, issue_csrf
 
 
@@ -411,6 +412,7 @@ def create_app(
     install_business(app, config, database, current, csrf, refund_confirmation)
     install_benefits(app, config, database, current, csrf)
     install_operations(app, config, database, current, csrf)
+    install_room_commercial(app, config, database, current, csrf)
     return app
 
 

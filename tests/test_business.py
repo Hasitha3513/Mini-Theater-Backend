@@ -794,3 +794,133 @@ def test_staff_quote_and_promo_code_lifecycle(documents):
         owner = db.get(Account, owner_id)
         owner.roles = ["customer"]
     assert post(c, preview_path, {"selection": selection}).status_code == 403
+
+
+def test_bulk_pricing_duration_templates_and_conditional_fees(documents):
+    c, factory, _, room, _ = setup(documents)
+    verify(c)
+    selection = request(room)
+    initial = post(c, "/availability", selection).json()["quote"]
+    start = datetime.fromisoformat(selection["start_at"])
+    with factory.begin() as db:
+        original = db.get(b.Room, room["id"])
+        other = b.Room(
+            project_id=original.project_id,
+            tenant_id=original.tenant_id,
+            data={**original.data, "name": "Second cinema"},
+        )
+        db.add(other)
+        db.flush()
+        second = other.id
+    rooms_path = "/api/business/v1/admin/commercial-rooms"
+
+    def targets():
+        return [
+            {"id": item["id"], "revision": item["revision"]} for item in c.get(rooms_path).json()
+        ]
+
+    bulk = "/admin/commercial-rooms/bulk"
+    template = post(
+        c,
+        "/admin/duration-templates",
+        {
+            "name": "Ninety minute schedule",
+            "min_minutes": 90,
+            "max_minutes": 180,
+            "step_minutes": 90,
+        },
+    )
+    assert template.status_code == 201
+    template_id = template.json()["id"]
+    assert (
+        post(c, bulk, {"rooms": targets(), "duration_template_id": template_id}).status_code == 200
+    )
+    assert post(c, "/availability", selection).json()["code"] == "booking_limits"
+    selection = {
+        **selection,
+        "start_at": start.replace(hour=9, minute=30).isoformat(),
+        "duration_minutes": 90,
+    }
+    start = datetime.fromisoformat(selection["start_at"])
+    # 09:30 UTC is 15:00 venue time, an aligned 90-minute start.
+    assert (
+        post(
+            c, "/availability", {**selection, "start_at": (start + timedelta(hours=1)).isoformat()}
+        ).json()["code"]
+        == "slot_alignment"
+    )
+
+    rules = {
+        "name": "Holiday fixed rate",
+        "id": "holiday-band",
+        "amount_minor": 400000,
+        "mode": "fixed",
+        "starts_at": (start - timedelta(days=1)).isoformat(),
+        "ends_at": (start + timedelta(days=1)).isoformat(),
+        "calendar": "holiday",
+        "minimum_minutes": 90,
+        "maximum_minutes": 90,
+        "priority": 5,
+    }
+    stale = targets()
+    assert (
+        post(
+            c, bulk, {"rooms": stale, "holiday_dates": [start.date().isoformat()], "rate": rules}
+        ).status_code
+        == 200
+    )
+    assert post(c, bulk, {"rooms": stale, "rate": rules}).json()["code"] == "commercial_changed"
+    assert (
+        post(c, bulk, {"rooms": targets(), "rate": {**rules, "id": "overlap"}}).json()["code"]
+        == "commercial_invalid"
+    )
+    assert all(len(item["rate_bands"]) == 1 for item in c.get(rooms_path).json())
+    fee = {
+        "id": "conditional-fee",
+        "name": "Holiday service fee",
+        "mode": "percent",
+        "value": 10,
+        "minimum_guests": 2,
+        "mandatory": False,
+        "starts_at": rules["starts_at"],
+        "ends_at": rules["ends_at"],
+        "calendar": "holiday",
+    }
+    assert post(c, bulk, {"rooms": targets(), "fee": fee}).status_code == 200
+    with factory.begin() as db:
+        record = db.get(b.Room, room["id"])
+        record.data = {
+            **record.data,
+            "discounts": [
+                {
+                    "id": "demo-ten",
+                    "priority": 1,
+                    "percent": 10,
+                    "starts_at": rules["starts_at"],
+                    "ends_at": rules["ends_at"],
+                }
+            ],
+        }
+    quote = post(c, "/availability", {**selection, "fee_ids": ["conditional-fee"]}).json()["quote"]
+    lines = {line["name"]: line["amount_minor"] for line in quote["lines"]}
+    assert lines["Room"] == 400000 and lines["Discount"] == -40000
+    assert lines["Holiday service fee"] == 36000
+    assert quote["fingerprint"] != initial["fingerprint"]
+    assert (
+        post(c, "/availability", {**selection, "guests": 1, "fee_ids": ["conditional-fee"]}).json()[
+            "code"
+        ]
+        == "fee_ineligible"
+    )
+    assert (
+        c.get(rooms_path + f"/{second}/history").json()[0]["after"]["conditional_fees"][0]["id"]
+        == "conditional-fee"
+    )
+    held = post(
+        c,
+        "/bookings",
+        {**selection, "fee_ids": ["conditional-fee"], "quote_fingerprint": quote["fingerprint"]},
+    )
+    assert held.status_code == 201
+    assert post(c, bulk, {"rooms": targets(), "fee": {**fee, "active": False}}).status_code == 200
+    assert c.get("/api/business/v1/bookings").json()[0]["quote"] == held.json()["quote"]

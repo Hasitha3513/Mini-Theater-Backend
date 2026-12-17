@@ -10,7 +10,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, String, UniqueConstraint, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
@@ -164,6 +164,101 @@ class Discount(Strict):
         return self
 
 
+class CommercialWindow(Strict):
+    starts_at: AwareDatetime
+    ends_at: AwareDatetime
+    weekdays: list[Annotated[int, Field(ge=0, le=6)]] = Field(default_factory=list, max_length=7)
+    calendar: Literal["all", "holiday", "regular"] = "all"
+    start_minute: int = Field(default=0, ge=0, lt=1440)
+    end_minute: int = Field(default=1440, gt=0, le=1440)
+    minimum_minutes: int = Field(default=30, ge=30, le=1440)
+    maximum_minutes: int = Field(default=1440, ge=30, le=1440)
+
+    @model_validator(mode="after")
+    def ordered_window(self) -> "CommercialWindow":
+        if (
+            self.ends_at <= self.starts_at
+            or self.end_minute <= self.start_minute
+            or self.minimum_minutes > self.maximum_minutes
+            or len(set(self.weekdays)) != len(self.weekdays)
+        ):
+            raise ValueError("Invalid commercial rule window")
+        return self
+
+    def matches(self, local: datetime, duration: int, holiday: bool) -> bool:
+        return (
+            self.starts_at <= local < self.ends_at
+            and (not self.weekdays or local.weekday() in self.weekdays)
+            and self.start_minute <= local.hour * 60 + local.minute < self.end_minute
+            and self.minimum_minutes <= duration <= self.maximum_minutes
+            and (self.calendar == "all" or (self.calendar == "holiday") == holiday)
+        )
+
+
+class CommercialRule(CommercialWindow):
+    id: str = Field(pattern=r"^[a-zA-Z0-9-]{1,36}$")
+    name: str = Field(min_length=1, max_length=80)
+    active: bool = True
+
+
+class RoomRate(CommercialRule):
+    priority: int = Field(ge=0, le=10000)
+    mode: Literal["hourly", "fixed"]
+    amount_minor: int = Field(gt=0, le=100000000, strict=True)
+
+    def overlaps(self, other: "RoomRate") -> bool:
+        return (
+            self.active
+            and other.active
+            and self.priority == other.priority
+            and self.starts_at < other.ends_at
+            and other.starts_at < self.ends_at
+            and (
+                self.calendar == "all" or other.calendar == "all" or self.calendar == other.calendar
+            )
+            and (
+                not self.weekdays
+                or not other.weekdays
+                or bool(set(self.weekdays) & set(other.weekdays))
+            )
+            and self.start_minute < other.end_minute
+            and other.start_minute < self.end_minute
+            and self.minimum_minutes <= other.maximum_minutes
+            and other.minimum_minutes <= self.maximum_minutes
+        )
+
+
+class ConditionalFee(CommercialRule):
+    mode: Literal["flat", "percent"]
+    value: int = Field(gt=0, le=100000000, strict=True)
+    mandatory: bool = True
+    minimum_guests: int = Field(default=1, ge=1, le=500)
+
+    @model_validator(mode="after")
+    def check_percent(self) -> "ConditionalFee":
+        if self.mode == "percent" and self.value > 100:
+            raise ValueError("Fee percentage cannot exceed 100")
+        return self
+
+
+class DurationTemplate(Strict):
+    name: str = Field(min_length=1, max_length=80)
+    active: bool = True
+    min_minutes: int = Field(ge=30, le=1440)
+    max_minutes: int = Field(ge=30, le=1440)
+    step_minutes: int = Field(ge=5, le=120)
+
+    @model_validator(mode="after")
+    def aligned(self) -> "DurationTemplate":
+        if (
+            self.min_minutes > self.max_minutes
+            or self.min_minutes % self.step_minutes
+            or self.max_minutes % self.step_minutes
+        ):
+            raise ValueError("Template limits must be ordered multiples of the booking interval")
+        return self
+
+
 class RoomInput(Strict):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(max_length=1000)
@@ -180,6 +275,10 @@ class RoomInput(Strict):
     extras: list[Extra] = Field(default_factory=list, max_length=30)
     category_id: str | None = Field(default=None, max_length=36)
     discounts: list[Discount] = Field(default_factory=list, max_length=30)
+    rate_bands: list[RoomRate] = Field(default_factory=list, max_length=30)
+    conditional_fees: list[ConditionalFee] = Field(default_factory=list, max_length=30)
+    holiday_dates: list[date] = Field(default_factory=list, max_length=366)
+    duration_template_id: str | None = Field(default=None, max_length=36)
     fee_percent: int = Field(default=0, ge=0, le=100)
     fee_minor: int = Field(default=0, ge=0, le=100000000, strict=True)
 
@@ -187,6 +286,15 @@ class RoomInput(Strict):
     def rules(self) -> "RoomInput":
         if self.max_minutes < self.min_minutes:
             raise ValueError("Invalid duration range")
+        for rules in (self.rate_bands, self.conditional_fees):
+            if len({rule.id for rule in rules}) != len(rules):
+                raise ValueError("Duplicate commercial rule IDs")
+        if any(
+            rate.overlaps(other)
+            for index, rate in enumerate(self.rate_bands)
+            for other in self.rate_bands[index + 1 :]
+        ):
+            raise ValueError("Equal-priority rate bands overlap")
         if len({s.id for s in self.extras}) != len(self.extras):
             raise ValueError("Duplicate extra identifiers")
         if len({s.id for s in self.discounts}) != len(self.discounts):
@@ -230,6 +338,7 @@ class BookingInput(Strict):
     duration_minutes: int = Field(ge=30, le=1440)
     guests: int = Field(ge=1, le=500)
     services: list[str] = Field(default_factory=list, max_length=30)
+    fee_ids: list[str] = Field(default_factory=list, max_length=30)
     discount_code: str = Field(default="", max_length=30)
     quote_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     idempotency_key: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9-]+$")
@@ -338,14 +447,8 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
         fail("booking_limits", "Guest count or duration is outside configured room limits", 422)
     local = start.astimezone(ZoneInfo(data.timezone))
     local_end = end.astimezone(ZoneInfo(data.timezone))
-    if local.second or local.microsecond or local.minute % data.step_minutes:
-        # Slot alignment uses minutes since midnight, supporting e.g.60minute steps.
-        if (
-            local.second
-            or local.microsecond
-            or (local.hour * 60 + local.minute) % data.step_minutes
-        ):
-            fail("slot_alignment", "Choose a configured time slot", 422)
+    if local.second or local.microsecond or (local.hour * 60 + local.minute) % data.step_minutes:
+        fail("slot_alignment", "Choose a configured time slot", 422)
     if any(
         local.date() <= d <= (local_end - timedelta(microseconds=1)).date()
         for d in data.closed_dates
@@ -366,7 +469,23 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
         fail("outside_hours", "Choose a session within opening hours")
     if any(s not in {x.id for x in data.extras} for s in body.services):
         fail("service_missing", "Selected service is unavailable", 422)
-    base = money(Decimal(data.hourly_minor) * body.duration_minutes / 60)
+    holiday = local.date() in data.holiday_dates
+    rate = max(
+        (
+            item
+            for item in data.rate_bands
+            if item.active and item.matches(local, body.duration_minutes, holiday)
+        ),
+        key=lambda item: item.priority,
+        default=None,
+    )
+    base = (
+        rate.amount_minor
+        if rate and rate.mode == "fixed"
+        else money(
+            Decimal(rate.amount_minor if rate else data.hourly_minor) * body.duration_minutes / 60
+        )
+    )
     from app.operations import eligible_offers
 
     discounts = [
@@ -417,6 +536,25 @@ def quote(db: Session, room: Room, body: BookingInput, actor: Account) -> dict[s
             + money(Decimal(base - discount) * data.fee_percent / 100),
         }
     )
+    fees = [
+        fee
+        for fee in data.conditional_fees
+        if fee.active
+        and body.guests >= fee.minimum_guests
+        and fee.matches(local, body.duration_minutes, holiday)
+    ]
+    if len(set(body.fee_ids)) != len(body.fee_ids) or not set(body.fee_ids).issubset(
+        {fee.id for fee in fees if not fee.mandatory}
+    ):
+        fail("fee_ineligible", "Select only currently available optional fees", 422)
+    for fee in fees:
+        if fee.mandatory or fee.id in body.fee_ids:
+            value = (
+                fee.value
+                if fee.mode == "flat"
+                else money(Decimal(base - discount) * fee.value / 100)
+            )
+            lines.append({"name": fee.name, "amount_minor": value})
     cfg = policy(db, actor)
     accepted = {
         "currency": "LKR",
@@ -451,6 +589,8 @@ def reserve(db: Session, actor: Account, body: BookingInput) -> Booking:
         )
     )
     request = body.model_dump(mode="json")
+    if not body.fee_ids:
+        request.pop("fee_ids")
     if existing:
         if existing.request != request:
             fail("idempotency_conflict", "Idempotency key belongs to another request")
